@@ -465,6 +465,7 @@ import AppKit
 import AVFoundation
 import AVKit
 import ImageIO
+import Network
 
 func mfDownsample(_ data: Data, maxPixel: Int) -> NSImage? {
     guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
@@ -552,6 +553,8 @@ struct MFPlaybackRequest: Identifiable {
     let url: URL
     let mediaSourceId: String
     let playSessionId: String
+    // true = url 是服务端直连流（mkv 等 AVPlayer 不认的容器），由本机 ffmpeg -c copy 转封成 HLS 再喂 AVPlayer
+    let localRemux: Bool
 }
 
 @MainActor
@@ -753,7 +756,17 @@ final class MFAppState: ObservableObject {
             errorText = "无法构造播放地址"
             return
         }
-        playback = MFPlaybackRequest(item: item, url: url, mediaSourceId: mediaSourceId, playSessionId: playSessionId)
+        // 服务端转码/封装被关（TranscodingUrl 为空）且容器 AVPlayer 不认（mkv 等）→ 走本地 ffmpeg 转封装
+        let c = container.lowercased()
+        let directContainer = c.contains("mp4") || c.contains("m4v") || c.contains("mov")
+        if transcodingURL == nil, !directContainer,
+           let direct = client.directStreamURL(itemId: item.id, mediaSourceId: mediaSourceId, playSessionId: playSessionId) {
+            playback = MFPlaybackRequest(item: item, url: direct, mediaSourceId: mediaSourceId,
+                                         playSessionId: playSessionId, localRemux: true)
+            return
+        }
+        playback = MFPlaybackRequest(item: item, url: url, mediaSourceId: mediaSourceId,
+                                     playSessionId: playSessionId, localRemux: false)
     }
 
     func reportStart(_ req: MFPlaybackRequest, positionSeconds: Double) async {
@@ -1044,6 +1057,216 @@ struct MFDetailView: View {
     }
 }
 
+// MARK: - 本地 HLS 转封装
+// 该 Emby 账号关了服务端转码/封装（EnableVideoPlaybackTranscoding / EnablePlaybackRemuxing = false），
+// HLS 请求会 400 "User does not have video remuxing permission"。原版 Moonfin 靠自带 libmpv 本地解 mkv；
+// 这里用 ffmpeg -c copy（不重编码）把直连流封成 event HLS，由本机 127.0.0.1 临时 HTTP 服务喂给 AVPlayer。
+
+enum MFRemuxError: LocalizedError {
+    case ffmpegMissing
+    case serverStartFailed
+    case badURL
+
+    var errorDescription: String? {
+        switch self {
+        case .ffmpegMissing: return "未找到 /opt/homebrew/bin/ffmpeg（brew install ffmpeg）"
+        case .serverStartFailed: return "本地 HLS 服务启动失败"
+        case .badURL: return "直连地址无效"
+        }
+    }
+}
+
+final class MFLocalFileServer {
+    private let dir: URL
+    private let queue = DispatchQueue(label: "io.moonfin.fast.localserver")
+    private var listener: NWListener?
+    private(set) var port: UInt16 = 0
+
+    init(dir: URL) { self.dir = dir }
+
+    func start() throws {
+        let l = try NWListener(using: .tcp, on: .any)
+        let ready = DispatchSemaphore(value: 0)
+        l.stateUpdateHandler = { state in
+            switch state {
+            case .ready, .failed, .cancelled: ready.signal()
+            default: break
+            }
+        }
+        l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+        l.start(queue: queue)
+        guard ready.wait(timeout: .now() + 5) == .success, let p = l.port?.rawValue else {
+            l.cancel()
+            throw MFRemuxError.serverStartFailed
+        }
+        port = p
+        listener = l
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receive(conn, buffer: Data(), tries: 0)
+    }
+
+    private func receive(_ conn: NWConnection, buffer: Data, tries: Int) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, err in
+            guard let self else { conn.cancel(); return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            if buf.range(of: Data("\r\n\r\n".utf8)) == nil && !done && err == nil && tries < 8 {
+                self.receive(conn, buffer: buf, tries: tries + 1)
+                return
+            }
+            self.respond(conn, request: buf)
+        }
+    }
+
+    private func respond(_ conn: NWConnection, request: Data) {
+        let text = String(data: request, encoding: .utf8) ?? ""
+        let lines = text.components(separatedBy: "\r\n")
+        guard let first = lines.first else { conn.cancel(); return }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2 else { conn.cancel(); return }
+        let rawPath = String(parts[1])
+        let name = rawPath.components(separatedBy: "?").first?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        guard !name.isEmpty, !name.contains(".."), !name.contains("/") else {
+            send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data())
+            return
+        }
+        let file = dir.appendingPathComponent(name)
+        guard let body = try? Data(contentsOf: file) else {
+            send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data())
+            return
+        }
+        let ctype: String
+        if name.hasSuffix(".m3u8") { ctype = "application/vnd.apple.mpegurl" }
+        else if name.hasSuffix(".ts") { ctype = "video/mp2t" }
+        else { ctype = "application/octet-stream" }
+
+        var rangeStart = 0
+        var rangeEnd = max(0, body.count - 1)
+        var partial = false
+        if let rl = lines.first(where: { $0.lowercased().hasPrefix("range:") }),
+           let eq = rl.firstIndex(of: "=") {
+            let v = rl[rl.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            let ab = v.split(separator: "-", omittingEmptySubsequences: false)
+            if ab.count == 2, let a = Int(ab[0]), body.count > 0 {
+                rangeStart = min(max(0, a), body.count - 1)
+                if let b = Int(ab[1]) { rangeEnd = min(b, body.count - 1) } else { rangeEnd = body.count - 1 }
+                partial = true
+            }
+        }
+        let slice: Data
+        if partial && rangeEnd >= rangeStart {
+            slice = body.subdata(in: rangeStart..<(rangeEnd + 1))
+        } else {
+            slice = body
+            rangeStart = 0
+            rangeEnd = max(0, body.count - 1)
+            partial = false
+        }
+        var headers = ["Content-Type": ctype, "Accept-Ranges": "bytes", "Content-Length": "\(slice.count)"]
+        if partial { headers["Content-Range"] = "bytes \(rangeStart)-\(rangeEnd)/\(body.count)" }
+        send(conn, status: partial ? "206 Partial Content" : "200 OK", headers: headers, body: slice)
+    }
+
+    private func send(_ conn: NWConnection, status: String, headers: [String: String], body: Data) {
+        var head = "HTTP/1.1 \(status)\r\n"
+        for (k, v) in headers { head += "\(k): \(v)\r\n" }
+        head += "Connection: close\r\n\r\n"
+        var out = Data(head.utf8)
+        out.append(body)
+        conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+    }
+}
+
+final class MFLocalRemux {
+    private let startSeconds: Double
+    private var dir: URL?
+    private var process: Process?
+    private var server: MFLocalFileServer?
+
+    init(startSeconds: Double) { self.startSeconds = startSeconds }
+
+    // Emby 的直连流会 302 到 CDN 域名（如 hxdcf.hxdemby.com）；ffmpeg 自己跟 302 后 Range 会错乱
+    // （读到 ~100KB 就 "File ended prematurely"），先由 URLSession 跟到最终地址再交给 ffmpeg。
+    private func resolveRedirect(_ url: URL) async -> URL {
+        var req = URLRequest(url: url)
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        req.timeoutInterval = 10
+        let cfg = URLSessionConfiguration.ephemeral
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+        if let (_, resp) = try? await session.data(for: req), let u = resp.url { return u }
+        return url
+    }
+
+    func start(sourceURL: URL) async throws -> URL {
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: "/opt/homebrew/bin/ffmpeg") else { throw MFRemuxError.ffmpegMissing }
+        let finalURL = await resolveRedirect(sourceURL)
+        let base = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("io.moonfin.fast/remux", isDirectory: true)
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        let d = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        dir = d
+
+        var args = ["-hide_banner", "-loglevel", "error", "-nostdin"]
+        if startSeconds > 1 { args += ["-ss", String(format: "%.3f", startSeconds)] }
+        args += ["-i", finalURL.absoluteString,
+                 "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-c", "copy", "-tag:v", "hvc1",
+                 "-f", "hls", "-hls_time", "6", "-hls_list_size", "0", "-hls_playlist_type", "event",
+                 "-hls_segment_filename", d.appendingPathComponent("seg_%05d.ts").path,
+                 d.appendingPathComponent("index.m3u8").path]
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        process = p
+
+        let srv = MFLocalFileServer(dir: d)
+        try srv.start()
+        server = srv
+        guard let url = URL(string: "http://127.0.0.1:\(srv.port)/index.m3u8") else { throw MFRemuxError.badURL }
+        return url
+    }
+
+    func waitReady(timeout: TimeInterval = 30) async -> Bool {
+        guard let d = dir else { return false }
+        let playlist = d.appendingPathComponent("index.m3u8")
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let text = try? String(contentsOf: playlist, encoding: .utf8), text.contains(".ts") { return true }
+            if let p = process, !p.isRunning { return false }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return false
+    }
+
+    func stop() {
+        if let p = process, p.isRunning { p.terminate() }
+        process = nil
+        server?.stop()
+        server = nil
+        if let d = dir {
+            // ffmpeg 收到 SIGTERM 后可能还会补写最后一个分片，删目录要晚一点重试一次
+            try? FileManager.default.removeItem(at: d)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+                try? FileManager.default.removeItem(at: d)
+            }
+        }
+        dir = nil
+    }
+}
+
 struct MFPlayerView: View {
     @EnvironmentObject var state: MFAppState
     let request: MFPlaybackRequest
@@ -1052,12 +1275,36 @@ struct MFPlayerView: View {
     @State private var player = AVPlayer()
     @State private var timer: Timer?
     @State private var started = false
+    @State private var remux: MFLocalRemux?
+    @State private var preparing = false
+    @State private var errorText: String?
+    @State private var reportOffset: Double = 0
+    @State private var lastPosition: Double = 0
+    @State private var timeObserver: Any?
 
     var body: some View {
         VStack(spacing: 0) {
-            VideoPlayer(player: player)
-                .onAppear { self.start() }
-                .onDisappear { self.stop() }
+            ZStack {
+                VideoPlayer(player: player)
+                    .onAppear { self.start() }
+                    .onDisappear { self.stop() }
+                if preparing {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("本地转封装中（-c copy，无重编码）…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.6)))
+                }
+                if let errorText {
+                    Text(errorText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.red)
+                        .padding(16)
+                }
+            }
             HStack(spacing: 12) {
                 Text(request.item.name)
                     .font(.system(size: 13, weight: .semibold))
@@ -1077,19 +1324,77 @@ struct MFPlayerView: View {
     private func start() {
         guard !started else { return }
         started = true
-        let item = AVPlayerItem(url: request.url)
+        let startSeconds = Double(request.item.positionTicks ?? 0) / 10_000_000.0
+        if request.localRemux {
+            preparing = true
+            let r = MFLocalRemux(startSeconds: startSeconds)
+            remux = r
+            Task {
+                do {
+                    let playlist = try await r.start(sourceURL: request.url)
+                    let ok = await r.waitReady(timeout: 30)
+                    if !ok {
+                        await MainActor.run {
+                            self.preparing = false
+                            self.errorText = "ffmpeg 转封装失败（检查 /opt/homebrew/bin/ffmpeg 与直连流）"
+                        }
+                        return
+                    }
+                    await MainActor.run {
+                        self.preparing = false
+                        self.beginPlayback(url: playlist, seekSeconds: 0, offset: startSeconds, liveEvent: true)
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.preparing = false
+                        self.errorText = "本地转封装启动失败: \(error.localizedDescription)"
+                    }
+                }
+            }
+        } else {
+            beginPlayback(url: request.url, seekSeconds: startSeconds, offset: 0, liveEvent: false)
+        }
+    }
+
+    private func beginPlayback(url: URL, seekSeconds: Double, offset: Double, liveEvent: Bool) {
+        reportOffset = offset
+        lastPosition = 0
+        let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
         player.play()
-        let startSeconds = Double(request.item.positionTicks ?? 0) / 10_000_000.0
-        if startSeconds > 5 {
-            player.seek(to: CMTime(seconds: startSeconds, preferredTimescale: 600))
+        // sheet 被上层一起关掉时 currentTime 可能已归零，持续记录最后已知位置，stop() 取 max
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 600), queue: .main) { t in
+            let s = t.seconds
+            if s.isFinite && s > self.lastPosition { self.lastPosition = s }
         }
-        Task { await state.reportStart(request, positionSeconds: startSeconds) }
+        if seekSeconds > 5 {
+            player.seek(to: CMTime(seconds: seekSeconds, preferredTimescale: 600))
+        }
+        if liveEvent {
+            // EVENT 型 HLS（未 ENDLIST）AVPlayer 会贴到已生成的最新边缘，ready 后拉回开头（= 续播点）
+            Task {
+                for _ in 0..<160 {
+                    let st = await MainActor.run { item.status }
+                    if st != .unknown { break }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                await MainActor.run {
+                    if item.status == .readyToPlay {
+                        self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.player.play()
+                    } else if item.status == .failed {
+                        self.errorText = "播放失败: \(item.error?.localizedDescription ?? "unknown")"
+                    }
+                }
+            }
+        }
+        Task { await state.reportStart(request, positionSeconds: offset + seekSeconds) }
         let req = request
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
             let pos = self.player.currentTime().seconds
+            if pos.isFinite && pos > self.lastPosition { self.lastPosition = pos }
             let paused = self.player.timeControlStatus == .paused
-            Task { await self.state.reportProgress(req, positionSeconds: pos, isPaused: paused) }
+            Task { await self.state.reportProgress(req, positionSeconds: self.reportOffset + pos, isPaused: paused) }
         }
     }
 
@@ -1098,9 +1403,21 @@ struct MFPlayerView: View {
         started = false
         timer?.invalidate()
         timer = nil
-        let pos = player.currentTime().seconds
+        if let o = timeObserver {
+            player.removeTimeObserver(o)
+            timeObserver = nil
+        }
+        let ct = player.currentTime().seconds
+        let pos = max(ct.isFinite ? ct : 0, lastPosition)
         player.pause()
-        Task { await state.reportStopped(request, positionSeconds: pos) }
+        remux?.stop()
+        remux = nil
+        var absolute = reportOffset + pos
+        // 起播失败（pos=0）时不要把续播点清成 0，保留原进度
+        if absolute < 1, let pt = request.item.positionTicks, pt > 0 {
+            absolute = Double(pt) / 10_000_000.0
+        }
+        Task { await state.reportStopped(request, positionSeconds: absolute) }
     }
 }
 

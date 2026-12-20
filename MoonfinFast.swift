@@ -1000,6 +1000,10 @@ struct MFDetailView: View {
         .background(Color(red: 0.06, green: 0.06, blue: 0.08))
         .preferredColorScheme(.dark)
         .task { await self.loadDetails() }
+        .sheet(item: $state.playback) { req in
+            MFPlayerView(request: req)
+                .environmentObject(self.state)
+        }
     }
 
     private var metaLine: String? {
@@ -1197,10 +1201,6 @@ struct MFHomeView: View {
         .preferredColorScheme(.dark)
         .sheet(item: $state.detail) { item in
             MFDetailView(item: item)
-                .environmentObject(self.state)
-        }
-        .sheet(item: $state.playback) { req in
-            MFPlayerView(request: req)
                 .environmentObject(self.state)
         }
         .task {

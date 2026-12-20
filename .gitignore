@@ -1,4 +1,4 @@
 .build/
-coretest
-MoonfinFast
+.swiftpm/
+Vele.app/
 *.log

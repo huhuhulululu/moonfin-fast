@@ -16,6 +16,7 @@ jobs:
       - name: Assemble app bundle
         run: |
           scripts/bundle.sh org.vele.app Vele.app
+          scripts/check_linked_frameworks.sh Vele.app
           ls -la Vele.app/Contents/MacOS/Vele
           plutil -lint Vele.app/Contents/Info.plist
 

@@ -31,7 +31,8 @@ targets += [
     .executableTarget(
         name: "Vele",
         dependencies: ["VeleCore", "VelePlayer"],
-        path: "Sources/Vele"
+        path: "Sources/Vele",
+        linkerSettings: [.linkedFramework("AVKit")]
     ),
 ]
 #endif

@@ -19,6 +19,8 @@ jobs:
           scripts/check_linked_frameworks.sh Vele.app
           ls -la Vele.app/Contents/MacOS/Vele
           plutil -lint Vele.app/Contents/Info.plist
+      - name: Run player tests
+        run: swift test --filter VelePlayerTests
 
   core-tests:
     runs-on: ubuntu-latest

@@ -28,6 +28,11 @@ targets += [
         dependencies: ["VeleCore"],
         path: "Sources/VelePlayer"
     ),
+    .testTarget(
+        name: "VelePlayerTests",
+        dependencies: ["VelePlayer"],
+        path: "Tests/VelePlayerTests"
+    ),
     .executableTarget(
         name: "Vele",
         dependencies: ["VeleCore", "VelePlayer"],

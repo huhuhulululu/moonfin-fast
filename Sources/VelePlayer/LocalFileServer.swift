@@ -20,34 +20,22 @@ public enum RemuxError: LocalizedError {
 }
 
 public final class LocalFileServer {
-    private static let loopbackHostString = "127.0.0.1"
-    private static let defaultStartupTimeout: TimeInterval = 5
-    private static let cancelWaitTimeout: TimeInterval = 2
-
     private let dir: URL
-    private let queue = DispatchQueue(label: "org.vele.app.localserver")
-    private let queueKey = DispatchSpecificKey<UInt8>()
-    private let stateLock = NSLock()
     private let bindPort: NWEndpoint.Port
     private let startupTimeout: TimeInterval
     private let allowReadyTransition: Bool
     private let resolvePort: (NWListener) -> UInt16?
     private let onListenerState: ((NWListener.State, UInt16?) -> Void)?
 
-    private var listener: NWListener?
-    private var cancelSemaphore: DispatchSemaphore?
-    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
-    public private(set) var port: UInt16 = 0
+    private let lifecycleLock = NSLock()
+    private var running: (listener: NWListener, connections: HLSConnections, port: UInt16)?
+
+    public var port: UInt16 {
+        lifecycleLock.withLock { running?.port ?? 0 }
+    }
 
     public convenience init(dir: URL) {
-        self.init(
-            dir: dir,
-            bindPort: .any,
-            startupTimeout: Self.defaultStartupTimeout,
-            allowReadyTransition: true,
-            resolvePort: { $0.port?.rawValue },
-            onListenerState: nil
-        )
+        self.init(dir: dir, bindPort: .any)
     }
 
     internal init(
@@ -64,7 +52,6 @@ public final class LocalFileServer {
         self.allowReadyTransition = allowReadyTransition
         self.resolvePort = resolvePort
         self.onListenerState = onListenerState
-        self.queue.setSpecific(key: queueKey, value: 1)
     }
 
     deinit {
@@ -72,137 +59,108 @@ public final class LocalFileServer {
     }
 
     public func start() throws {
-        stop()
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        stopLocked()
 
-        guard let loopbackAddress = IPv4Address(Self.loopbackHostString) else {
-            throw RemuxError.serverStartFailed
-        }
+        guard let loopback = IPv4Address("127.0.0.1") else { throw RemuxError.serverStartFailed }
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(loopbackAddress), port: bindPort)
-
-        let l: NWListener
-        do {
-            l = try NWListener(using: parameters)
-        } catch {
-            throw RemuxError.serverStartFailed
-        }
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(loopback), port: bindPort)
+        guard let listener = try? NWListener(using: parameters) else { throw RemuxError.serverStartFailed }
 
         let ready = DispatchSemaphore(value: 0)
-        let cancelled = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        var isReady = false
-        var startupSignaled = false
-        var cancelSignaled = false
-
-        let signalStartup: () -> Void = {
-            if !startupSignaled {
-                startupSignaled = true
-                ready.signal()
-            }
-        }
-        let signalCancel: () -> Void = {
-            if !cancelSignaled {
-                cancelSignaled = true
-                cancelled.signal()
-            }
-        }
-
-        l.stateUpdateHandler = { [weak self, weak l] state in
-            self?.onListenerState?(state, l?.port?.rawValue)
-            lock.lock()
+        let connections = HLSConnections(dir: dir)
+        listener.stateUpdateHandler = { [weak listener, allowReadyTransition, onListenerState] state in
+            onListenerState?(state, listener?.port?.rawValue)
             switch state {
-            case .ready:
-                if self?.allowReadyTransition ?? false {
-                    isReady = true
-                    signalStartup()
-                }
-            case .failed:
-                signalStartup()
+            case .ready where allowReadyTransition, .failed:
+                ready.signal()
             case .cancelled:
-                signalStartup()
-                signalCancel()
+                connections.listenerCancelled()
             default:
                 break
             }
-            lock.unlock()
         }
-        l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
-        l.start(queue: queue)
+        connections.start(listener)
 
-        let waited = ready.wait(timeout: .now() + startupTimeout)
-        lock.lock()
-        let becameReady = isReady
-        lock.unlock()
-
-        guard waited == .success, becameReady, let p = resolvePort(l), p != 0 else {
-            tearDown(listener: l, cancelled: cancelled)
+        guard ready.wait(timeout: .now() + startupTimeout) == .success,
+              case .ready = listener.state,
+              let port = resolvePort(listener), port != 0 else {
+            connections.cancelAndWait(listener)
             throw RemuxError.serverStartFailed
         }
-
-        stateLock.lock()
-        listener = l
-        cancelSemaphore = cancelled
-        port = p
-        stateLock.unlock()
+        running = (listener, connections, port)
     }
 
     public func stop() {
-        stateLock.lock()
-        let l = listener
-        let cancelled = cancelSemaphore
-        listener = nil
-        cancelSemaphore = nil
-        port = 0
-        stateLock.unlock()
+        lifecycleLock.withLock { stopLocked() }
+    }
 
-        if let l, let cancelled {
-            tearDown(listener: l, cancelled: cancelled)
-        } else {
-            cancelActiveConnections()
+    private func stopLocked() {
+        guard let running else { return }
+        running.connections.cancelAndWait(running.listener)
+        self.running = nil
+    }
+}
+
+// 每次启动独享一个串行回调队列。只有回调读写 active，调用线程可以在队列外等清理完成。
+private final class HLSConnections {
+    private let queue = DispatchQueue(label: "org.vele.app.localserver")
+    private let finished = DispatchGroup()
+    private let dir: URL
+    private var active: [ObjectIdentifier: NWConnection] = [:]
+
+    init(dir: URL) {
+        self.dir = dir
+    }
+
+    func start(_ listener: NWListener) {
+        finished.enter()
+        listener.newConnectionHandler = handle
+        listener.start(queue: queue)
+    }
+
+    func cancelAndWait(_ listener: NWListener) {
+        withExtendedLifetime(self) {
+            listener.cancel()
+            finished.wait()
         }
     }
 
-    private func tearDown(listener l: NWListener, cancelled: DispatchSemaphore) {
-        l.newConnectionHandler = nil
-        l.cancel()
-        if DispatchQueue.getSpecific(key: queueKey) == nil {
-            _ = cancelled.wait(timeout: .now() + Self.cancelWaitTimeout)
+    func listenerCancelled() {
+        // .cancelled 是监听器最后一次回调，此时所有已接受的连接都已加入等待组。
+        for connection in active.values {
+            connection.forceCancel()
         }
-        l.stateUpdateHandler = nil
-        cancelActiveConnections()
-    }
-
-    private func cancelActiveConnections() {
-        stateLock.lock()
-        let connections = Array(activeConnections.values)
-        activeConnections.removeAll()
-        stateLock.unlock()
-        for conn in connections {
-            conn.cancel()
-        }
-    }
-
-    private func close(_ conn: NWConnection) {
-        stateLock.lock()
-        activeConnections.removeValue(forKey: ObjectIdentifier(conn))
-        stateLock.unlock()
-        conn.cancel()
+        finished.leave()
     }
 
     private func handle(_ conn: NWConnection) {
-        stateLock.lock()
-        activeConnections[ObjectIdentifier(conn)] = conn
-        stateLock.unlock()
+        let id = ObjectIdentifier(conn)
+        active[id] = conn
+        finished.enter()
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .failed:
+                self.active[id]?.cancel()
+            case .cancelled:
+                self.active.removeValue(forKey: id)
+                self.finished.leave()
+            default:
+                break
+            }
+        }
         conn.start(queue: queue)
         receive(conn, buffer: Data(), tries: 0)
     }
 
     private func receive(_ conn: NWConnection, buffer: Data, tries: Int) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, err in
-            guard let self else { conn.cancel(); return }
+            guard let self, err == nil else { conn.cancel(); return }
             var buf = buffer
             if let data { buf.append(data) }
-            if buf.range(of: Data("\r\n\r\n".utf8)) == nil && !done && err == nil && tries < 8 {
+            if buf.range(of: Data("\r\n\r\n".utf8)) == nil && !done && tries < 8 {
                 self.receive(conn, buffer: buf, tries: tries + 1)
                 return
             }
@@ -213,9 +171,9 @@ public final class LocalFileServer {
     private func respond(_ conn: NWConnection, request: Data) {
         let text = String(data: request, encoding: .utf8) ?? ""
         let lines = text.components(separatedBy: "\r\n")
-        guard let first = lines.first else { close(conn); return }
+        guard let first = lines.first else { conn.cancel(); return }
         let parts = first.split(separator: " ")
-        guard parts.count >= 2 else { close(conn); return }
+        guard parts.count >= 2 else { conn.cancel(); return }
         let rawPath = String(parts[1])
         let name = rawPath.components(separatedBy: "?").first?.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
         guard !name.isEmpty, !name.contains(".."), !name.contains("/") else {
@@ -265,12 +223,6 @@ public final class LocalFileServer {
         head += "Connection: close\r\n\r\n"
         var out = Data(head.utf8)
         out.append(body)
-        conn.send(content: out, completion: .contentProcessed { [weak self] _ in
-            if let self {
-                self.close(conn)
-            } else {
-                conn.cancel()
-            }
-        })
+        conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
     }
 }

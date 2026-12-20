@@ -15,33 +15,38 @@ final class LocalFileServerTests: XCTestCase {
         return dir
     }
 
-    private func listeningTCPAddressesForCurrentProcess() throws -> [String] {
+    private func tcpSockets(in state: String) throws -> [Int32: String] {
         let pid = ProcessInfo.processInfo.processIdentifier
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        proc.arguments = ["-nP", "-a", "-p", "\(pid)", "-iTCP", "-sTCP:LISTEN", "-F", "n"]
+        proc.arguments = ["-nP", "-a", "-p", "\(pid)", "-iTCP", "-sTCP:\(state)", "-Ffn"]
         let stdout = Pipe()
-        let stderr = Pipe()
         proc.standardOutput = stdout
-        proc.standardError = stderr
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
 
         // lsof exits 1 with empty output when the process has no matching sockets.
         if proc.terminationStatus != 0 && !(proc.terminationStatus == 1 && outData.isEmpty) {
-            let errText = String(data: errData, encoding: .utf8) ?? ""
-            XCTFail("lsof exited with status \(proc.terminationStatus): \(errText)")
+            XCTFail("lsof exited with status \(proc.terminationStatus)")
         }
 
         let output = String(data: outData, encoding: .utf8) ?? ""
-        return output
-            .split(whereSeparator: \.isNewline)
-            .compactMap { line -> String? in
-                guard line.first == "n" else { return nil }
-                return String(line.dropFirst())
+        var sockets: [Int32: String] = [:]
+        var descriptor: Int32?
+        for line in output.split(whereSeparator: \.isNewline) {
+            if line.first == "f" {
+                descriptor = Int32(line.dropFirst())
+            } else if line.first == "n", let descriptor {
+                sockets[descriptor] = String(line.dropFirst())
             }
+        }
+        return sockets
+    }
+
+    private func listeningTCPAddressesForCurrentProcess() throws -> [String] {
+        Array(try tcpSockets(in: "LISTEN").values)
     }
 
     private func listeningAddresses(forPort port: UInt16) throws -> [String] {
@@ -49,25 +54,37 @@ final class LocalFileServerTests: XCTestCase {
         return try listeningTCPAddressesForCurrentProcess().filter { $0.hasSuffix(suffix) }
     }
 
-    private func canConnectToIPv4Loopback(port: UInt16) -> Bool {
+    private func connectToIPv4Loopback(port: UInt16) throws -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        guard inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1 else {
-            return false
-        }
+        addr.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
 
         let result = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        return result == 0
+        guard result == 0 else {
+            let error = POSIXError(.init(rawValue: errno) ?? .EIO)
+            Darwin.close(fd)
+            throw error
+        }
+        return fd
+    }
+
+    private func assertConnectionRefused(port: UInt16) throws {
+        do {
+            let fd = try connectToIPv4Loopback(port: port)
+            Darwin.close(fd)
+            XCTFail("Unexpected connection after shutdown")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .ECONNREFUSED)
+        }
     }
 
     // A1: Bound local listening address is explicitly 127.0.0.1, never wildcard.
@@ -117,9 +134,14 @@ final class LocalFileServerTests: XCTestCase {
 
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
+        var endpoint = URLComponents()
+        endpoint.scheme = "http"
+        endpoint.host = "127.0.0.1"
+        endpoint.port = Int(boundPort)
+        let baseURL = try XCTUnwrap(endpoint.url)
 
         // Playlist fetch
-        let playlistURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(boundPort)/index.m3u8"))
+        let playlistURL = baseURL.appendingPathComponent("index.m3u8")
         let (fetchedPlaylist, playlistResp) = try await session.data(from: playlistURL)
         let playlistHTTP = try XCTUnwrap(playlistResp as? HTTPURLResponse)
         XCTAssertEqual(playlistHTTP.statusCode, 200)
@@ -129,7 +151,7 @@ final class LocalFileServerTests: XCTestCase {
         XCTAssertEqual(fetchedPlaylist, playlistData)
 
         // Closed Range request on segment
-        let segmentURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(boundPort)/seg_00000.ts"))
+        let segmentURL = baseURL.appendingPathComponent("seg_00000.ts")
         var rangeReq = URLRequest(url: segmentURL)
         rangeReq.setValue("bytes=10-49", forHTTPHeaderField: "Range")
         let (partialData, partialResp) = try await session.data(for: rangeReq)
@@ -152,7 +174,7 @@ final class LocalFileServerTests: XCTestCase {
         XCTAssertEqual(tailData, segmentData.subdata(in: 200..<256))
 
         // Missing file returns 404
-        let missingURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(boundPort)/missing.ts"))
+        let missingURL = baseURL.appendingPathComponent("missing.ts")
         let (_, missingResp) = try await session.data(from: missingURL)
         let missingHTTP = try XCTUnwrap(missingResp as? HTTPURLResponse)
         XCTAssertEqual(missingHTTP.statusCode, 404)
@@ -161,7 +183,7 @@ final class LocalFileServerTests: XCTestCase {
         server.stop()
         XCTAssertEqual(server.port, 0)
         XCTAssertTrue(try listeningAddresses(forPort: boundPort).isEmpty)
-        XCTAssertFalse(canConnectToIPv4Loopback(port: boundPort))
+        try assertConnectionRefused(port: boundPort)
     }
 
     // A3: Forced partial startup timeout throws and leaves no listening port behind.
@@ -200,7 +222,7 @@ final class LocalFileServerTests: XCTestCase {
 
         if let leakedPort = boundDuringStartup {
             XCTAssertTrue(try listeningAddresses(forPort: leakedPort).isEmpty)
-            XCTAssertFalse(canConnectToIPv4Loopback(port: leakedPort))
+            try assertConnectionRefused(port: leakedPort)
         }
         XCTAssertEqual(Set(try listeningTCPAddressesForCurrentProcess()), beforeSockets)
     }
@@ -240,8 +262,49 @@ final class LocalFileServerTests: XCTestCase {
 
         let leakedPort = try XCTUnwrap(boundDuringStartup, "Expected NWListener to reach ready state")
         XCTAssertTrue(try listeningAddresses(forPort: leakedPort).isEmpty)
-        XCTAssertFalse(canConnectToIPv4Loopback(port: leakedPort))
+        try assertConnectionRefused(port: leakedPort)
         XCTAssertEqual(Set(try listeningTCPAddressesForCurrentProcess()), beforeSockets)
+    }
+
+    func testFailedStartupClosesAcceptedConnectionsBeforeThrowing() throws {
+        var clients: [Int32] = []
+        var accepted: [Int32] = []
+        defer { for client in clients { Darwin.close(client) } }
+
+        let server = LocalFileServer(dir: try makeTempDir(), resolvePort: { listener in
+            do {
+                let port = try XCTUnwrap(listener.port?.rawValue)
+                for _ in 0..<3 {
+                    clients.append(try self.connectToIPv4Loopback(port: port))
+                }
+                // 确认每个客户端都有服务端描述符，避免只测到监听器的连接队列。
+                let deadline = ContinuousClock.now + .seconds(2)
+                repeat {
+                    let sockets = try self.tcpSockets(in: "ESTABLISHED")
+                    accepted = sockets.filter { $0.value.hasPrefix("127.0.0.1:\(port)->") }.map(\.key)
+                } while accepted.count < clients.count && ContinuousClock.now < deadline
+                XCTAssertEqual(accepted.count, clients.count)
+            } catch {
+                XCTFail("Could not establish an idle connection: \(error)")
+            }
+            return nil
+        })
+        defer { server.stop() }
+
+        do {
+            try server.start()
+            XCTFail("Expected startup to fail without a port")
+        } catch RemuxError.serverStartFailed {
+            // 抛错后立即采样，不给异步清理额外的等待时间。
+            let allClosed = accepted.allSatisfy { Darwin.fcntl($0, F_GETFD) == -1 && errno == EBADF }
+            let allDisconnected = clients.allSatisfy { client in
+                var byte: UInt8 = 0
+                let count = Darwin.recv(client, &byte, 1, MSG_DONTWAIT)
+                return count == 0 || (count == -1 && errno == ECONNRESET)
+            }
+            XCTAssertTrue(allClosed, "仍有已接受连接的描述符未关闭")
+            XCTAssertTrue(allDisconnected, "仍有空闲客户端未收到 EOF 或连接重置")
+        }
     }
 
     // Fail-closed: if loopback binding fails (port already occupied), start() throws without falling back to wildcard.

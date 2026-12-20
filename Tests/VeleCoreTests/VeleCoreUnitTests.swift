@@ -3,24 +3,59 @@ import XCTest
 @testable import VeleCore
 
 final class VeleCoreUnitTests: XCTestCase {
-    private var baseURL: URL {
-        let port = ProcessInfo.processInfo.environment["VELE_MOCK_PORT"] ?? "18096"
-        return URL(string: "http://127.0.0.1:\(port)")!
-    }
+    private let sampleSession = VeleSession(
+        serverURL: MockServer.baseURL.absoluteString,
+        serverName: "fixture",
+        serverId: "fixture",
+        userId: "fixture",
+        userName: "fixture",
+        token: UUID().uuidString
+    )
 
     func testAuthHeaderUsesVeleClientName() {
-        let header = veleAuthHeader(token: "tok-test", deviceId: "dev-1")
+        let value = UUID().uuidString
+        let header = veleAuthHeader(token: value, deviceId: MockServer.deviceId)
         XCTAssertTrue(header.contains("Client=\"Vele\""))
-        XCTAssertTrue(header.contains("DeviceId=\"dev-1\""))
-        XCTAssertTrue(header.contains("Token=\"tok-test\""))
+        XCTAssertTrue(header.contains("DeviceId=\"\(MockServer.deviceId)\""))
+        XCTAssertTrue(header.contains("Token=\"\(value)\""))
 
-        let anonHeader = veleAuthHeader(token: nil, deviceId: "dev-1")
+        let anonHeader = veleAuthHeader(token: nil, deviceId: MockServer.deviceId)
         XCTAssertTrue(anonHeader.contains("Client=\"Vele\""))
         XCTAssertFalse(anonHeader.contains("Token="))
     }
 
     func testCacheDirectoryUsesVeleBundleId() {
         XCTAssertEqual(VeleCache.shared.root.lastPathComponent, "org.vele.app")
+    }
+
+    func testLateWaiterCannotRemoveImageRetry() async {
+        let downloads = InFlightDownloads<Int?>()
+        let key = "image"
+        let first = downloads.task(for: key) { nil }
+        let waiter = downloads.task(for: key) { 1 }
+        XCTAssertEqual(first, waiter)
+
+        let failed = await first.value
+        XCTAssertNil(failed)
+        downloads.finish(first, for: key)
+
+        // Hold the retry open until the last waiter for the failed task resumes.
+        let (stream, gate) = AsyncStream<Int>.makeStream()
+        let retry = downloads.task(for: key) {
+            var iterator = stream.makeAsyncIterator()
+            return await iterator.next()
+        }
+        XCTAssertNotEqual(first, retry)
+        _ = await waiter.value
+        downloads.finish(waiter, for: key)
+        let joined = downloads.task(for: key) { 2 }
+        XCTAssertEqual(joined, retry)
+
+        gate.yield(3)
+        gate.finish()
+        let result = await joined.value
+        XCTAssertEqual(result, 3)
+        downloads.finish(joined, for: key)
     }
 
     func testLegacyDefaultsMigrationOneTime() throws {
@@ -37,24 +72,17 @@ final class VeleCoreUnitTests: XCTestCase {
             legacy.removePersistentDomain(forName: legacyDomain)
         }
 
-        let sampleSession = VeleSession(
-            serverURL: "http://127.0.0.1:8096",
-            serverName: "TestServer",
-            serverId: "srv-test",
-            userId: "u-test",
-            userName: "tester",
-            token: "tok-test"
-        )
         let sessionData = try JSONEncoder().encode(sampleSession)
-        legacy.set("legacy-dev-42", forKey: veleLegacyDeviceIdKey)
+        legacy.set(MockServer.deviceId, forKey: veleLegacyDeviceIdKey)
         legacy.set(sessionData, forKey: veleLegacySessionKey)
 
-        veleMigrateLegacyDefaults(to: target, legacyDomain: legacyDomain)
-        XCTAssertEqual(target.string(forKey: veleDeviceIdKey), "legacy-dev-42")
+        let deviceId = veleDeviceId(defaults: target, legacyDomain: legacyDomain)
+        XCTAssertTrue(deviceId == MockServer.deviceId)
+        XCTAssertTrue(target.string(forKey: veleDeviceIdKey) == deviceId)
         let migratedData = target.data(forKey: veleSessionKey)
         XCTAssertNotNil(migratedData)
         let decoded = try migratedData.map { try JSONDecoder().decode(VeleSession.self, from: $0) }
-        XCTAssertEqual(decoded, sampleSession)
+        XCTAssertTrue(decoded == sampleSession)
 
         // Removing session (logout) must not resurrect legacy session on next launch
         target.removeObject(forKey: veleSessionKey)
@@ -76,27 +104,19 @@ final class VeleCoreUnitTests: XCTestCase {
             legacy.removePersistentDomain(forName: legacyDomain)
         }
 
-        target.set("existing-dev", forKey: veleDeviceIdKey)
-        legacy.set("legacy-dev-99", forKey: veleLegacyDeviceIdKey)
+        target.set(MockServer.deviceId, forKey: veleDeviceIdKey)
+        legacy.set(UUID().uuidString, forKey: veleLegacyDeviceIdKey)
 
         veleMigrateLegacyDefaults(to: target, legacyDomain: legacyDomain)
-        XCTAssertEqual(target.string(forKey: veleDeviceIdKey), "existing-dev")
+        XCTAssertTrue(target.string(forKey: veleDeviceIdKey) == MockServer.deviceId)
     }
 
     func testImageURLSelection() {
-        let session = VeleSession(
-            serverURL: "http://127.0.0.1:8096",
-            serverName: "TestServer",
-            serverId: "srv1",
-            userId: "u1",
-            userName: "tester",
-            token: "tok123"
-        )
-        let client = VeleClient(baseURL: URL(string: "http://127.0.0.1:8096")!, session: session)
+        let client = MockServer.client(session: sampleSession)
 
         let movie = VeleItem(
             id: "m1",
-            name: "Sample Movie",
+            name: "item-1",
             type: "Movie",
             primaryTag: "pTag",
             backdropTag: "bTag"
@@ -113,7 +133,7 @@ final class VeleCoreUnitTests: XCTestCase {
 
         let episode = VeleItem(
             id: "e1",
-            name: "Episode 1",
+            name: "item-2",
             type: "Episode",
             parentThumbItemId: "s1",
             parentThumbTag: "pt1"
@@ -133,8 +153,8 @@ final class VeleCoreUnitTests: XCTestCase {
     }
 
     func testHomeLoaderBuildsSpecsAndLoadsConcurrently() async throws {
-        let session = try await VeleClient.login(baseURL: baseURL, username: "alice", password: "secret")
-        let client = VeleClient(baseURL: baseURL, session: session)
+        let session = try await MockServer.login()
+        let client = MockServer.client(session: session)
         let views = try await client.views()
         let specs = VeleHomeLoader.rowSpecs(client: client, libraries: views)
         // resume + nextup + movies + tvshows (music excluded)

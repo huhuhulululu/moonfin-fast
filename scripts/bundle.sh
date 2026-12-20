@@ -8,6 +8,14 @@ fi
 
 BUNDLE_ID="$1"
 OUT_APP="$2"
+if [[ "$OUT_APP" != /* ]]; then
+  OUT_APP="$PWD/$OUT_APP"
+fi
+
+if [[ "${OUT_APP##*/}" != ?*.app || -L "$OUT_APP" || ( -e "$OUT_APP" && ! -d "$OUT_APP" ) ]]; then
+  echo "Error: expected an output directory ending in .app" >&2
+  exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -22,7 +30,7 @@ if [ ! -x "$BIN_PATH" ]; then
   exit 1
 fi
 
-rm -rf "$OUT_APP"
+rm -rf -- "$OUT_APP"
 mkdir -p "$OUT_APP/Contents/MacOS"
 cp "$BIN_PATH" "$OUT_APP/Contents/MacOS/Vele"
 chmod +x "$OUT_APP/Contents/MacOS/Vele"

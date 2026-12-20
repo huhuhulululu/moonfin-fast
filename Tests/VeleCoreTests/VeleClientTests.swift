@@ -2,32 +2,47 @@ import Foundation
 import XCTest
 @testable import VeleCore
 
-final class VeleClientTests: XCTestCase {
-    private var baseURL: URL {
-        let port = ProcessInfo.processInfo.environment["VELE_MOCK_PORT"] ?? "18096"
-        return URL(string: "http://127.0.0.1:\(port)")!
+enum MockServer {
+    static let deviceId = "fixture-\(UUID().uuidString)"
+    private static let port = ProcessInfo.processInfo.environment["VELE_MOCK_PORT"].flatMap(UInt16.init)
+    static let baseURL: URL = {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = port.map(Int.init)
+        return components.url!
+    }()
+
+    static func login(password: String = "valid") async throws -> VeleSession {
+        _ = try XCTUnwrap(port, "Run with python3 Tests/run_core_tests.py")
+        return try await VeleClient.login(baseURL: baseURL, username: "fixture", password: password, deviceId: deviceId)
     }
 
+    static func client(session: VeleSession) -> VeleClient {
+        VeleClient(baseURL: baseURL, session: session, deviceId: deviceId)
+    }
+}
+
+final class VeleClientTests: XCTestCase {
     private func makeClient() async throws -> (VeleSession, VeleClient) {
-        let session = try await VeleClient.login(baseURL: baseURL, username: "alice", password: "secret")
-        let client = VeleClient(baseURL: baseURL, session: session)
-        return (session, client)
+        let session = try await MockServer.login()
+        return (session, MockServer.client(session: session))
     }
 
     // Assertions 1-5: login rejection and session fields
-    func testLoginRejectsBadPassword() async {
+    func testLoginRejectsBadPassword() async throws {
         do {
-            _ = try await VeleClient.login(baseURL: baseURL, username: "alice", password: "bad")
+            _ = try await MockServer.login(password: "invalid")
             XCTFail("bad password should fail")
-        } catch {
+        } catch VeleError.http(401, _) {
             // Expected rejection
         }
     }
 
     func testLoginSessionFields() async throws {
-        let session = try await VeleClient.login(baseURL: baseURL, username: "alice", password: "secret")
-        XCTAssertEqual(session.token, "tok123", "login token")
-        XCTAssertEqual(session.userId, "u1", "login userId")
+        let session = try await MockServer.login()
+        XCTAssertTrue(session.token == "accepted", "login token")
+        XCTAssertEqual(session.userId, "fixture", "login userId")
         XCTAssertEqual(session.serverName, "MockJellyfin", "serverName from /System/Info/Public")
         XCTAssertEqual(session.serverId, "srv1", "serverId")
     }
@@ -64,19 +79,19 @@ final class VeleClientTests: XCTestCase {
         let (_, client) = try await makeClient()
         let latest = try await client.latest(parentId: "lib1", limit: 20)
         XCTAssertEqual(latest.count, 1)
-        XCTAssertEqual(latest[0].name, "Oppenheimer", "latest array form")
+        XCTAssertEqual(latest[0].name, "item-2", "latest array form")
 
         let embyLatest = try await client.latest(parentId: "lib3", limit: 20)
         XCTAssertEqual(embyLatest.count, 1)
-        XCTAssertEqual(embyLatest[0].name, "EmbyLatest", "emby latest fallback /Users/{id}/Items/Latest")
+        XCTAssertEqual(embyLatest[0].name, "item-3", "emby latest fallback /Users/{id}/Items/Latest")
     }
 
     // Assertions 13-15: search, seasons, episodes
     func testSearchSeasonsAndEpisodes() async throws {
         let (_, client) = try await makeClient()
-        let search = try await client.items(searchTerm: "Dune", limit: 60)
+        let search = try await client.items(searchTerm: "query", limit: 60)
         XCTAssertEqual(search.count, 1)
-        XCTAssertEqual(search[0].name, "Dune Dune", "search items")
+        XCTAssertEqual(search[0].name, "item-query", "search items")
 
         let seasons = try await client.seasons(seriesId: "s1")
         XCTAssertEqual(seasons.count, 1)
@@ -103,7 +118,7 @@ final class VeleClientTests: XCTestCase {
             playSessionId: "ps1"
         )
         XCTAssertEqual(turl?.absoluteString.contains("master.m3u8"), true, "transcode url path")
-        XCTAssertEqual(turl?.absoluteString.contains("api_key=tok123"), true, "transcode url api_key")
+        XCTAssertEqual(turl?.absoluteString.contains("api_key=\(client.session.token)"), true, "transcode url api_key")
 
         let durl = client.playbackURL(
             itemId: "m2",
@@ -123,7 +138,7 @@ final class VeleClientTests: XCTestCase {
         let img = client.imageURL(itemId: "m1", type: "Primary", tag: "tagA", maxWidth: 320)
         XCTAssertEqual(img?.absoluteString.contains("/Items/m1/Images/Primary"), true, "image url path")
         XCTAssertEqual(img?.absoluteString.contains("maxWidth=320"), true, "image url maxWidth")
-        XCTAssertEqual(img?.absoluteString.contains("api_key=tok123"), true, "image url api_key")
+        XCTAssertEqual(img?.absoluteString.contains("api_key=\(client.session.token)"), true, "image url api_key")
     }
 
     // Playback progress reporting endpoints
@@ -139,10 +154,13 @@ final class VeleClientTests: XCTestCase {
         let (session, client) = try await makeClient()
         let resume = try await client.resume(limit: 20)
         let rows = [VeleHomeRow(id: "resume", title: "继续观看", items: resume)]
-        VeleCache.shared.saveHome(rows, session: session)
-        let loaded = VeleCache.shared.loadHome(session: session)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = VeleCache(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        cache.saveHome(rows, session: session)
+        let loaded = cache.loadHome(session: session)
         XCTAssertEqual(loaded?.first?.items.first?.id, "m1", "cache roundtrip")
-        VeleCache.shared.clear(session: session)
-        XCTAssertNil(VeleCache.shared.loadHome(session: session), "cache clear")
+        cache.clear(session: session)
+        XCTAssertNil(cache.loadHome(session: session), "cache clear")
     }
 }

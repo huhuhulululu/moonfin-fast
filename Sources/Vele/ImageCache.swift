@@ -18,8 +18,7 @@ func veleDownsample(_ data: Data, maxPixel: Int) -> NSImage? {
 final class ImageCache {
     static let shared = ImageCache()
     private let mem = NSCache<NSString, NSImage>()
-    private let lock = NSLock()
-    private var inflight: [String: Task<NSImage?, Never>] = [:]
+    private let inflight = InFlightDownloads<NSImage?>()
     private let dir: URL
     private let http: URLSession
 
@@ -44,26 +43,16 @@ final class ImageCache {
             mem.setObject(img, forKey: key)
             return img
         }
-        let task: Task<NSImage?, Never> = lock.withLock {
-            if let existing = inflight[keyString] {
-                return existing
-            }
-            let http = self.http
-            let created = Task<NSImage?, Never> { () -> NSImage? in
-                var req = URLRequest(url: url)
-                req.timeoutInterval = 15
-                guard let (data, resp) = try? await http.data(for: req),
-                      let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode) else { return nil }
-                try? data.write(to: file, options: .atomic)
-                return veleDownsample(data, maxPixel: maxPixel)
-            }
-            inflight[keyString] = created
-            return created
+        let task = inflight.task(for: keyString) { [http] in
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 15
+            guard let (data, resp) = try? await http.data(for: req),
+                  let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode) else { return nil }
+            try? data.write(to: file, options: .atomic)
+            return veleDownsample(data, maxPixel: maxPixel)
         }
         let img = await task.value
-        lock.withLock {
-            _ = inflight.removeValue(forKey: keyString)
-        }
+        inflight.finish(task, for: keyString)
         if let img { mem.setObject(img, forKey: key) }
         return img
     }

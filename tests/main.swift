@@ -31,6 +31,8 @@ Task {
         check(next.count == 1 && next[0].parentThumbItemId == "s1", "nextup parentThumbItemId")
         let latest = try await c.latest(parentId: "lib1", limit: 20)
         check(latest.count == 1 && latest[0].name == "Oppenheimer", "latest array form")
+        let embyLatest = try await c.latest(parentId: "lib3", limit: 20)
+        check(embyLatest.count == 1 && embyLatest[0].name == "EmbyLatest", "emby latest fallback /Users/{id}/Items/Latest")
         let search = try await c.items(searchTerm: "Dune", limit: 60)
         check(search.count == 1 && search[0].name == "Dune Dune", "search items")
         let seasons = try await c.seasons(seriesId: "s1")

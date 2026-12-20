@@ -52,9 +52,14 @@ class H(BaseHTTPRequestHandler):
                      ParentIndexNumber=1, IndexNumber=1, ParentThumbItemId="s1", ParentThumbImageTag="pt1")]})
         if p == '/Items/Latest':
             parent = q.get('ParentId', [''])[0]
+            if parent == 'lib3':
+                # 模拟 Emby 4.x：没有 /Items/Latest
+                return self._send(404, {"error": "not found"})
             if parent == 'lib1':
                 return self._send(200, [item("m2", "Oppenheimer", "Movie", ProductionYear=2023, ImageTags={"Primary": "tagB"})])
             return self._send(200, [item("e2", "Ep2", "Episode", SeriesId="s1", ParentIndexNumber=1, IndexNumber=2)])
+        if p == '/Users/u1/Items/Latest':
+            return self._send(200, [item("e3", "EmbyLatest", "Episode", SeriesId="s1", ParentIndexNumber=1, IndexNumber=3)])
         if p == '/Users/u1/Items':
             term = q.get('SearchTerm', [''])[0]
             return self._send(200, {"Items": [item("m1", "Dune " + term, "Movie", ImageTags={"Primary": "tagA"})]})

@@ -285,7 +285,12 @@ final class MFClient {
     func latest(parentId: String, limit: Int = 20) async throws -> [MFItem] {
         let q = ["UserId": session.userId, "ParentId": parentId, "Limit": "\(limit)", "Fields": "Overview,ProductionYear",
                  "EnableImageTypes": "Primary,Thumb,Backdrop", "ImageTypeLimit": "1"]
-        return items(from: try await request("GET", "/Items/Latest", query: q))
+        do {
+            return items(from: try await request("GET", "/Items/Latest", query: q))
+        } catch MFError.http(let code, _) where code == 404 {
+            // Emby 4.x 没有 /Items/Latest，最新条目在 /Users/{id}/Items/Latest
+            return items(from: try await request("GET", "/Users/\(session.userId)/Items/Latest", query: q))
+        }
     }
 
     func items(parentId: String? = nil, includeTypes: String? = nil, searchTerm: String? = nil,

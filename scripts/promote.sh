@@ -30,19 +30,17 @@ if [ ! -d "$VELE_NEXT_APP" ]; then
   exit 1
 fi
 
-python3 - "$VELE_APP" "$VELE_NEXT_APP" "$VELE_PREV_APP" "$ACCEPT_RESULT" <<'PY'
-import hashlib
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/deploy-next.sh"
+check_bundle_paths "$VELE_APP" "$VELE_NEXT_APP" "$VELE_PREV_APP"
+
+EXPECTED_SHA="$(python3 - "$ACCEPT_RESULT" <<'PY'
 import json
 import os
 import re
 import sys
 
-prod_app, next_app, prev_app, result_path = sys.argv[1:5]
-
-paths = {os.path.realpath(p) for p in (prod_app, next_app, prev_app)}
-if len(paths) != 3:
-    sys.stderr.write("Error: VELE_APP, VELE_NEXT_APP, and VELE_PREV_APP must be distinct paths\n")
-    sys.exit(1)
+result_path = sys.argv[1]
 
 if not os.path.isfile(result_path):
     sys.stderr.write(f"Error: acceptance result not found: {result_path}\n")
@@ -68,23 +66,34 @@ if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", exp
     sys.stderr.write("Error: refusing promote because binarySha256 is missing or invalid\n")
     sys.exit(1)
 
-next_bin = os.path.join(next_app, "Contents", "MacOS", "Vele")
-if not os.path.isfile(next_bin) or os.path.islink(next_bin):
-    sys.stderr.write(f"Error: next app binary missing: {next_bin}\n")
-    sys.exit(1)
+print(expected_sha.lower())
+PY
+)"
+
+verify_binary() {
+  python3 - "$1" "$EXPECTED_SHA" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+app = Path(sys.argv[1])
+expected_sha = sys.argv[2]
+binary = app / "Contents" / "MacOS" / "Vele"
+if not binary.is_file() or any(p.is_symlink() for p in (app, binary.parent.parent, binary.parent, binary)):
+    sys.exit("Error: missing or linked bundle binary")
 
 h = hashlib.sha256()
-with open(next_bin, "rb") as f:
+with binary.open("rb") as f:
     for chunk in iter(lambda: f.read(65536), b""):
         h.update(chunk)
 actual_sha = h.hexdigest()
 
-if actual_sha.lower() != expected_sha.lower():
-    sys.stderr.write(
-        f"Error: refusing promote because binarySha256 mismatch (expected {expected_sha.lower()}, actual {actual_sha.lower()})\n"
-    )
-    sys.exit(1)
+if actual_sha != expected_sha:
+    sys.exit("Error: refusing promote because binarySha256 mismatch")
 PY
+}
+
+verify_binary "$VELE_NEXT_APP"
 
 TARGET_DIR="$(dirname "$VELE_APP")"
 mkdir -p "$TARGET_DIR"
@@ -97,8 +106,13 @@ trap cleanup EXIT
 
 STAGE_APP="$STAGE_DIR/Vele.app"
 cp -R "$VELE_NEXT_APP" "$STAGE_APP"
+verify_binary "$STAGE_APP"
 
 INFO_PLIST="$STAGE_APP/Contents/Info.plist"
+if [ -L "$INFO_PLIST" ]; then
+  echo 'Error: refusing linked Info.plist' >&2
+  exit 1
+fi
 if [ -f "$INFO_PLIST" ]; then
   python3 - "$INFO_PLIST" <<'PY'
 import sys

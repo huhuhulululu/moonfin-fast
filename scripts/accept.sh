@@ -12,6 +12,7 @@ MAX_LAYOUT_CONFLICTS="${MAX_LAYOUT_CONFLICTS:-0}"
 MAX_FIRST_PAINT_MS="${MAX_FIRST_PAINT_MS:-}"
 
 NEXT_BIN="$VELE_NEXT_APP/Contents/MacOS/Vele"
+rm -f -- "$VELE_ACCEPT_RESULT"
 if [ ! -x "$NEXT_BIN" ]; then
   echo "Error: next app binary not found or not executable: $NEXT_BIN" >&2
   exit 1
@@ -25,7 +26,8 @@ mkdir -p \
 
 rm -f -- "$VELE_SELFTEST_JSON" "$VELE_SNAPSHOT_PNG"
 
-BINARY_SHA256="$(python3 - "$NEXT_BIN" <<'PY'
+binary_sha256() {
+  python3 - "$NEXT_BIN" <<'PY'
 import hashlib
 import sys
 
@@ -35,8 +37,9 @@ with open(sys.argv[1], "rb") as f:
         h.update(chunk)
 print(h.hexdigest())
 PY
-)"
+}
 
+BINARY_SHA256="$(binary_sha256)"
 LOG_START="$(date '+%Y-%m-%d %H:%M:%S')"
 
 APP_PID=""
@@ -61,15 +64,10 @@ set -e
 APP_PID_DONE="$APP_PID"
 APP_PID=""
 
-LAYOUT_CONFLICTS="-1"
-if [ -x /usr/bin/log ]; then
-  PREDICATE="processID == ${APP_PID_DONE} AND subsystem == \"com.apple.AppKit\" AND category == \"Layout\" AND eventMessage CONTAINS \"Unable to simultaneously satisfy constraints\""
-  set +e
-  LOG_NDJSON="$(/usr/bin/log show --style ndjson --info --debug --start "$LOG_START" --predicate "$PREDICATE" 2>/dev/null)"
-  LOG_EXIT=$?
-  set -e
-  if [ "$LOG_EXIT" -eq 0 ]; then
-    LAYOUT_CONFLICTS="$(printf '%s\n' "$LOG_NDJSON" | python3 - <<'PY'
+FINAL_SHA256="$(binary_sha256 2>/dev/null || true)"
+PREDICATE="processID == ${APP_PID_DONE} AND subsystem == \"com.apple.AppKit\" AND category == \"Layout\" AND eventMessage CONTAINS \"Unable to simultaneously satisfy constraints\""
+if ! LAYOUT_CONFLICTS="$(/usr/bin/log show --style ndjson --info --debug \
+  --start "$LOG_START" --predicate "$PREDICATE" 2>/dev/null | python3 -c '
 import json
 import sys
 
@@ -82,13 +80,12 @@ for line in sys.stdin:
     try:
         obj = json.loads(line)
     except json.JSONDecodeError:
-        continue
+        sys.exit(1)
     if isinstance(obj, dict) and needle in str(obj.get("eventMessage", "")):
         count += 1
 print(count)
-PY
-)"
-  fi
+')"; then
+  LAYOUT_CONFLICTS=-1
 fi
 
 python3 - \
@@ -100,7 +97,9 @@ python3 - \
   "$LAYOUT_CONFLICTS" \
   "$MAX_FAILED_IMAGES" \
   "$MAX_LAYOUT_CONFLICTS" \
-  "$MAX_FIRST_PAINT_MS" <<'PY'
+  "$MAX_FIRST_PAINT_MS" \
+  "$APP_PID_DONE" \
+  "$FINAL_SHA256" <<'PY'
 import json
 import os
 import sys
@@ -116,7 +115,9 @@ import tempfile
     max_failed_images_raw,
     max_layout_conflicts_raw,
     max_first_paint_raw,
-) = sys.argv[1:10]
+    pid_raw,
+    final_sha256,
+) = sys.argv[1:]
 
 selftest_exit = int(selftest_exit_raw)
 layout_conflicts = int(layout_conflicts_raw)
@@ -143,6 +144,10 @@ def add_check(name: str, passed: bool, detail: str) -> None:
 
 # 1. exit 0
 add_check("exit 0", selftest_exit == 0, f"exitCode={selftest_exit}")
+
+same_process = isinstance(selftest, dict) and selftest.get("pid") == int(pid_raw)
+same_binary = same_process and selftest.get("binarySha256") == binary_sha256 == final_sha256
+add_check("binarySha256", same_binary, "matched running process" if same_binary else "process or binary mismatch")
 
 # 2. window.visible
 if isinstance(selftest, dict) and isinstance(selftest.get("window"), dict):

@@ -7,6 +7,8 @@ struct SelfTestConfig: Sendable {
     let outputPath: String
     let snapshotPath: String?
     let timeout: TimeInterval
+    // Capture the executable at startup, before the refresh can outlive a deployment.
+    let binarySha256 = SelfTestRunner.computeBinarySha256()
 
     static func parseOrExit(arguments: [String]) -> SelfTestConfig? {
         var outputPath: String?
@@ -180,6 +182,7 @@ enum SelfTestRunner {
         if refreshFailed {
             let report = buildReport(
                 state: state,
+                binarySha256: config.binarySha256,
                 launchedAt: launchedAt,
                 window: activeWindow(),
                 rows: []
@@ -216,6 +219,7 @@ enum SelfTestRunner {
         let window = activeWindow()
         let report = buildReport(
             state: state,
+            binarySha256: config.binarySha256,
             launchedAt: launchedAt,
             window: window,
             rows: rowReports
@@ -266,13 +270,13 @@ enum SelfTestRunner {
         window.isVisible
             && !window.isMiniaturized
             && window.contentView != nil
-            && window.frame.width > 0
-            && window.frame.height > 0
+            && VeleDiagnostics.intersectsScreen(window.frame, screens: NSScreen.screens.map(\.frame))
     }
 
     @MainActor
     private static func buildReport(
         state: AppState,
+        binarySha256: String,
         launchedAt: Date,
         window: NSWindow?,
         rows: [SelfTestReport.RowInfo]
@@ -298,7 +302,7 @@ enum SelfTestRunner {
             bundleId: Bundle.main.bundleIdentifier ?? "unknown",
             pid: ProcessInfo.processInfo.processIdentifier,
             launchedAtISO: formatter.string(from: launchedAt),
-            binarySha256: computeBinarySha256(),
+            binarySha256: binarySha256,
             window: windowInfo,
             timing: SelfTestReport.TimingInfo(
                 firstPaintMs: state.firstPaintMs,
@@ -464,7 +468,7 @@ enum SelfTestRunner {
         try data.write(to: url, options: .atomic)
     }
 
-    private static func computeBinarySha256() -> String {
+    fileprivate static func computeBinarySha256() -> String {
         let binaryURL = Bundle.main.executableURL
             ?? URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         guard let handle = try? FileHandle(forReadingFrom: binaryURL) else {
@@ -472,10 +476,12 @@ enum SelfTestRunner {
         }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
-            let chunk = (try? handle.read(upToCount: 65_536)) ?? nil
-            guard let chunk, !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
+        do {
+            while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return ""
         }
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()

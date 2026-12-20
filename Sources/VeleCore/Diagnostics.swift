@@ -61,6 +61,10 @@ public final class VeleDiagnostics: @unchecked Sendable {
 
     public init() {}
 
+    public static func intersectsScreen(_ frame: CGRect, screens: [CGRect]) -> Bool {
+        screens.contains { NSIntersectsRect(frame, $0) }
+    }
+
     public func recordEndpoint(name: String, ms: Int, status: Int) {
         let record = EndpointRecord(name: name, ms: max(0, ms), status: status)
         lock.withLock {

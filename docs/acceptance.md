@@ -33,7 +33,7 @@ Selftest output contains only generic operational metrics and never includes ser
 | `pid` | integer | Process ID of the running `Vele` instance. |
 | `launchedAtISO` | string | Launch timestamp in UTC ISO-8601 format. |
 | `binarySha256` | string | Lowercase hex SHA-256 of the running executable binary. |
-| `window.visible` | boolean | Whether an on-screen, non-miniaturized window with positive dimensions is present. |
+| `window.visible` | boolean | A visible, non-miniaturized window has a content view and overlaps at least one display by a positive area. |
 | `window.width` | integer | Window width in points (`0` if not visible). |
 | `window.height` | integer | Window height in points (`0` if not visible). |
 | `timing.firstPaintMs` | integer | Milliseconds from launch to first home content paint (`-1` if not painted). |
@@ -120,7 +120,7 @@ Written by `scripts/accept.sh` (default `~/Library/Logs/Vele/accept/accept-resul
 Builds and installs `org.vele.app.next` via `scripts/bundle.sh`.
 
 - `VELE_NEXT_APP`: Destination bundle path (default `~/Applications/Vele-next.app`).
-- `VELE_APP`: Production bundle path (default `~/Applications/Vele.app`), guarded so `deploy-next.sh` refuses if `VELE_NEXT_APP` resolves to `VELE_APP`.
+- `VELE_APP` sets the production bundle path (default `~/Applications/Vele.app`). Deployment rejects equal or nested bundle paths, including aliases through symlinks or case-insensitive volumes. For missing paths the guard also compares case-folded names.
 
 ### `scripts/accept.sh`
 
@@ -132,14 +132,17 @@ Runs `$VELE_NEXT_APP/Contents/MacOS/Vele` with `--selftest` and `--snapshot`, co
 - `VELE_SELFTEST_JSON`: Output path for selftest JSON (default `$VELE_ACCEPT_DIR/selftest.json`).
 - `VELE_SNAPSHOT_PNG`: Output path for snapshot PNG (default `$VELE_ACCEPT_DIR/snapshot.png`).
 
+The selftest PID must match the launched process. The SHA-256 recorded at app startup must match the candidate binary both before launch and after exit. A failed log query or malformed log record fails the layout check.
+
 ### `scripts/promote.sh`
 
 Validates `accept-result.json` (either passed as `$1` or via `$VELE_ACCEPT_RESULT` / `$VELE_ACCEPT_DIR/accept-result.json`):
 
 1. `pass` must be boolean `true`.
-2. `binarySha256` must match the SHA-256 of `$VELE_NEXT_APP/Contents/MacOS/Vele`.
+2. `binarySha256` must match both `$VELE_NEXT_APP/Contents/MacOS/Vele` and the staged copy of that executable.
+3. The installed, candidate and backup bundles must have distinct, non-overlapping paths. `VELE_PREV_APP` defaults to `Vele.prev.app` beside the installed bundle.
 
-If either check fails, `promote.sh` exits non-zero and leaves `$VELE_APP` untouched. Otherwise it copies `$VELE_NEXT_APP`, sets `CFBundleIdentifier` to `org.vele.app` in `Info.plist`, moves the existing `$VELE_APP` to `Vele.prev.app` in the same directory, and installs the new bundle at `$VELE_APP`.
+If any check fails, `promote.sh` exits non-zero before moving the installed bundle. On success it sets `CFBundleIdentifier` to `org.vele.app` in the staged `Info.plist`, moves the existing `$VELE_APP` to `$VELE_PREV_APP` and installs the staged bundle at `$VELE_APP`.
 
 ## Thresholds
 

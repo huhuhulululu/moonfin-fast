@@ -1,4 +1,39 @@
 #!/usr/bin/env bash
+
+# Shared by deployment and promotion before either changes any bundle.
+check_bundle_paths() {
+  python3 - "$@" <<'PY'
+from itertools import permutations
+from pathlib import Path
+import sys
+import unicodedata
+
+def folded(path):
+    return unicodedata.normalize("NFD", str(path)).casefold()
+
+def contains(root, other):
+    for ancestor in (other, *other.parents):
+        if root == ancestor:
+            return True
+        try:
+            if root.samefile(ancestor):
+                return True
+        except FileNotFoundError:
+            # On first install there is no inode to compare on case-insensitive volumes.
+            if folded(root) == folded(ancestor):
+                return True
+    return False
+
+for left, right in permutations(map(Path, sys.argv[1:]), 2):
+    if contains(left, right) or contains(left.resolve(), right.resolve()):
+        sys.exit("Error: app bundle paths must be distinct and cannot contain one another")
+PY
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 set -euo pipefail
 
 VELE_APP="${VELE_APP:-$HOME/Applications/Vele.app}"
@@ -17,22 +52,7 @@ if [[ "${VELE_NEXT_APP##*/}" != ?*.app || -L "$VELE_NEXT_APP" || ( -e "$VELE_NEX
   exit 1
 fi
 
-python3 - "$VELE_APP" "$VELE_NEXT_APP" <<'PY'
-import os
-import sys
-
-prod_raw, next_raw = sys.argv[1], sys.argv[2]
-prod_abs = os.path.abspath(prod_raw)
-next_abs = os.path.abspath(next_raw)
-prod_real = os.path.realpath(prod_raw)
-next_real = os.path.realpath(next_raw)
-
-if prod_abs == next_abs or prod_real == next_real:
-    sys.stderr.write(
-        f"Error: VELE_NEXT_APP ({next_raw}) must not resolve to VELE_APP ({prod_raw})\n"
-    )
-    sys.exit(1)
-PY
+check_bundle_paths "$VELE_APP" "$VELE_NEXT_APP"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$(dirname "$VELE_NEXT_APP")"

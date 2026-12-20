@@ -3,6 +3,19 @@ import XCTest
 @testable import VeleCore
 
 final class DiagnosticsTests: XCTestCase {
+    func testWindowMustOverlapAScreenWithPositiveArea() {
+        let screens = [CGRect(x: -200, y: 0, width: 100, height: 100),
+                       CGRect(x: 0, y: 0, width: 100, height: 100)]
+        func visible(_ x: CGFloat) -> Bool {
+            VeleDiagnostics.intersectsScreen(CGRect(x: x, y: 10, width: 30, height: 30), screens: screens)
+        }
+        XCTAssertFalse(visible(1100))
+        XCTAssertFalse(visible(100))
+        XCTAssertFalse(visible(-80))
+        XCTAssertTrue(visible(-110))
+        XCTAssertTrue(visible(99))
+    }
+
     func testInitialSnapshotIsEmpty() {
         let diag = VeleDiagnostics()
         let snap = diag.snapshot()

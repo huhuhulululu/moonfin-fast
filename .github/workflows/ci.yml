@@ -9,12 +9,16 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build full app (SwiftUI + AppKit + AVKit)
+      - name: Swift version
+        run: swift --version
+      - name: Build release binary
+        run: swift build -c release
+      - name: Assemble app bundle
         run: |
-          swiftc -O -swift-version 5 -parse-as-library MoonfinFast.swift -o MoonfinFast \
-            -framework SwiftUI -framework AppKit -framework AVKit -framework AVFoundation
-          ls -la MoonfinFast
-          file MoonfinFast
+          scripts/bundle.sh org.vele.app Vele.app
+          scripts/check_linked_frameworks.sh Vele.app
+          ls -la Vele.app/Contents/MacOS/Vele
+          plutil -lint Vele.app/Contents/Info.plist
 
   core-tests:
     runs-on: ubuntu-latest
@@ -22,12 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Swift version
         run: swift --version
-      - name: Build core + tests (Linux, SwiftUI block excluded by canImport)
-        run: swiftc -swift-version 5 -O MoonfinFast.swift tests/main.swift -o coretest
-      - name: Run mock Jellyfin end-to-end tests
-        run: |
-          python3 tests/mock_jellyfin.py 18096 &
-          SERVER_PID=$!
-          for i in $(seq 1 100); do curl -s -o /dev/null http://127.0.0.1:18096/System/Info/Public && break; sleep 0.2; done
-          ./coretest
-          kill "$SERVER_PID"
+      - name: Test mock, runner and bundle scripts
+        run: python3 -B Tests/test_scripts.py
+      - name: Run core tests against mock server
+        run: python3 Tests/run_core_tests.py

@@ -1,0 +1,368 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public final class VeleClient {
+    public let baseURL: URL
+    public let session: VeleSession
+    private let http: URLSession
+
+    public init(baseURL: URL, session: VeleSession) {
+        self.baseURL = baseURL
+        self.session = session
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 30
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        self.http = URLSession(configuration: cfg)
+    }
+
+    public func endpoint(_ path: String, query: [String: String] = [:]) -> URL? {
+        guard var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        var p = comp.path
+        if p.hasSuffix("/") { p.removeLast() }
+        comp.path = p + path
+        if !query.isEmpty {
+            comp.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        return comp.url
+    }
+
+    public func request(_ method: String, _ path: String, query: [String: String] = [:], body: [String: Any]? = nil) async throws -> Any {
+        guard let url = endpoint(path, query: query) else { throw VeleError.badURL(path) }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue(veleAuthHeader(token: session.token), forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await http.data(for: req)
+        guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+        guard (200..<300).contains(httpResp.statusCode) else {
+            throw VeleError.http(httpResp.statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
+        }
+        if data.isEmpty { return [String: Any]() }
+        return try JSONSerialization.jsonObject(with: data)
+    }
+
+    public static func publicInfo(baseURL: URL) async throws -> [String: Any] {
+        guard var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw VeleError.badURL(baseURL.absoluteString) }
+        var p = comp.path
+        if p.hasSuffix("/") { p.removeLast() }
+        comp.path = p + "/System/Info/Public"
+        guard let url = comp.url else { throw VeleError.badURL(baseURL.absoluteString) }
+        var req = URLRequest(url: url)
+        req.setValue(veleAuthHeader(token: nil), forHTTPHeaderField: "Authorization")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let httpResp = resp as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode) else {
+            throw VeleError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "")
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    public static func login(baseURL: URL, username: String, password: String) async throws -> VeleSession {
+        guard var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw VeleError.badURL(baseURL.absoluteString) }
+        var p = comp.path
+        if p.hasSuffix("/") { p.removeLast() }
+        comp.path = p + "/Users/AuthenticateByName"
+        guard let url = comp.url else { throw VeleError.badURL(baseURL.absoluteString) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(veleAuthHeader(token: nil), forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["Username": username, "Pw": password])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+        guard (200..<300).contains(httpResp.statusCode) else {
+            throw VeleError.http(httpResp.statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
+        }
+        guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = j["AccessToken"] as? String,
+              let user = j["User"] as? [String: Any],
+              let userId = user["Id"] as? String else {
+            throw VeleError.decoding("登录响应缺少 AccessToken / User")
+        }
+        let userName = (user["Name"] as? String) ?? username
+        let serverId = (j["ServerId"] as? String) ?? ""
+        var serverName = baseURL.host ?? baseURL.absoluteString
+        if let info = try? await publicInfo(baseURL: baseURL), let n = info["ServerName"] as? String, !n.isEmpty {
+            serverName = n
+        }
+        return VeleSession(
+            serverURL: veleNormalizeBase(baseURL),
+            serverName: serverName,
+            serverId: serverId,
+            userId: userId,
+            userName: userName,
+            token: token
+        )
+    }
+
+    private func items(from any: Any) -> [VeleItem] {
+        if let dict = any as? [String: Any], let arr = dict["Items"] as? [[String: Any]] {
+            return arr.compactMap { VeleItem(json: $0) }
+        }
+        if let arr = any as? [[String: Any]] {
+            return arr.compactMap { VeleItem(json: $0) }
+        }
+        return []
+    }
+
+    // MARK: Home Data
+
+    public func views() async throws -> [VeleItem] {
+        items(from: try await request("GET", "/Users/\(session.userId)/Views"))
+    }
+
+    public func resume(limit: Int = 20) async throws -> [VeleItem] {
+        let q = [
+            "UserId": session.userId,
+            "Limit": "\(limit)",
+            "MediaTypes": "Video",
+            "Fields": "Overview,ProductionYear",
+            "EnableImageTypes": "Primary,Thumb,Backdrop",
+            "ImageTypeLimit": "1"
+        ]
+        return items(from: try await request("GET", "/Users/\(session.userId)/Items/Resume", query: q))
+    }
+
+    public func nextUp(limit: Int = 20) async throws -> [VeleItem] {
+        let q = [
+            "UserId": session.userId,
+            "Limit": "\(limit)",
+            "Fields": "Overview,ProductionYear",
+            "EnableImageTypes": "Primary,Thumb,Backdrop",
+            "ImageTypeLimit": "1"
+        ]
+        return items(from: try await request("GET", "/Shows/NextUp", query: q))
+    }
+
+    public func latest(parentId: String, limit: Int = 20) async throws -> [VeleItem] {
+        let q = [
+            "UserId": session.userId,
+            "ParentId": parentId,
+            "Limit": "\(limit)",
+            "Fields": "Overview,ProductionYear",
+            "EnableImageTypes": "Primary,Thumb,Backdrop",
+            "ImageTypeLimit": "1"
+        ]
+        do {
+            return items(from: try await request("GET", "/Items/Latest", query: q))
+        } catch VeleError.http(let code, _) where code == 404 {
+            // Emby 4.x exposes latest items at /Users/{id}/Items/Latest instead of /Items/Latest
+            return items(from: try await request("GET", "/Users/\(session.userId)/Items/Latest", query: q))
+        }
+    }
+
+    public func items(
+        parentId: String? = nil,
+        includeTypes: String? = nil,
+        searchTerm: String? = nil,
+        sortBy: String = "SortName",
+        sortDescending: Bool = false,
+        limit: Int = 60,
+        recursive: Bool = true
+    ) async throws -> [VeleItem] {
+        var q: [String: String] = [
+            "UserId": session.userId,
+            "Limit": "\(limit)",
+            "Recursive": recursive ? "true" : "false",
+            "Fields": "Overview,ProductionYear",
+            "EnableImageTypes": "Primary,Backdrop,Thumb",
+            "ImageTypeLimit": "1",
+            "SortBy": sortBy,
+            "SortOrder": sortDescending ? "Descending" : "Ascending",
+            "IncludeItemTypes": includeTypes ?? "Movie,Series"
+        ]
+        if let parentId, !parentId.isEmpty { q["ParentId"] = parentId }
+        if let searchTerm, !searchTerm.isEmpty { q["SearchTerm"] = searchTerm }
+        return items(from: try await request("GET", "/Users/\(session.userId)/Items", query: q))
+    }
+
+    public func item(id: String) async throws -> VeleItem? {
+        let any = try await request("GET", "/Users/\(session.userId)/Items/\(id)")
+        if let d = any as? [String: Any] { return VeleItem(json: d) }
+        return nil
+    }
+
+    public func seasons(seriesId: String) async throws -> [VeleItem] {
+        let q = [
+            "UserId": session.userId,
+            "Fields": "Overview,ProductionYear",
+            "EnableImageTypes": "Primary,Backdrop",
+            "ImageTypeLimit": "1"
+        ]
+        return items(from: try await request("GET", "/Shows/\(seriesId)/Seasons", query: q))
+    }
+
+    public func episodes(seriesId: String, seasonId: String) async throws -> [VeleItem] {
+        let q = [
+            "UserId": session.userId,
+            "SeasonId": seasonId,
+            "Fields": "Overview,ProductionYear",
+            "EnableImageTypes": "Primary,Thumb,Backdrop",
+            "ImageTypeLimit": "1",
+            "SortBy": "IndexNumber"
+        ]
+        return items(from: try await request("GET", "/Shows/\(seriesId)/Episodes", query: q))
+    }
+
+    // MARK: Images
+
+    public func imageURL(
+        itemId: String,
+        type: String,
+        tag: String? = nil,
+        maxWidth: Int? = nil,
+        maxHeight: Int? = nil
+    ) -> URL? {
+        var q: [String: String] = ["quality": "90", "api_key": session.token]
+        if let tag, !tag.isEmpty { q["tag"] = tag }
+        if let maxWidth { q["maxWidth"] = "\(maxWidth)" }
+        if let maxHeight { q["maxHeight"] = "\(maxHeight)" }
+        return endpoint("/Items/\(itemId)/Images/\(type)", query: q)
+    }
+
+    // MARK: Playback
+
+    public func playbackInfo(itemId: String) async throws -> [String: Any] {
+        let profile: [String: Any] = [
+            "Name": veleClientName,
+            "MaxStreamingBitrate": 120_000_000,
+            "DirectPlayProfiles": [
+                [
+                    "Container": "mp4,m4v,mov",
+                    "Type": "Video",
+                    "VideoCodec": "h264,hevc",
+                    "AudioCodec": "aac,ac3,eac3,mp3,alac,flac"
+                ]
+            ],
+            "TranscodingProfiles": [
+                [
+                    "Container": "ts",
+                    "Type": "Video",
+                    "Protocol": "hls",
+                    "VideoCodec": "h264",
+                    "AudioCodec": "aac",
+                    "Context": "Streaming",
+                    "MaxAudioChannels": "2"
+                ]
+            ],
+            "SubtitleProfiles": [
+                ["Format": "vtt", "Method": "External"]
+            ]
+        ]
+        let body: [String: Any] = [
+            "UserId": session.userId,
+            "DeviceProfile": profile,
+            "AutoOpenLiveStream": true
+        ]
+        let any = try await request("POST", "/Items/\(itemId)/PlaybackInfo", query: ["UserId": session.userId], body: body)
+        return any as? [String: Any] ?? [:]
+    }
+
+    public func directStreamURL(itemId: String, mediaSourceId: String, playSessionId: String) -> URL? {
+        let q = [
+            "Static": "true",
+            "MediaSourceId": mediaSourceId,
+            "PlaySessionId": playSessionId,
+            "api_key": session.token
+        ]
+        return endpoint("/Videos/\(itemId)/stream", query: q)
+    }
+
+    public func hlsURL(itemId: String, mediaSourceId: String, playSessionId: String) -> URL? {
+        let q = [
+            "MediaSourceId": mediaSourceId,
+            "PlaySessionId": playSessionId,
+            "api_key": session.token,
+            "VideoCodec": "h264",
+            "AudioCodec": "aac",
+            "SegmentContainer": "ts",
+            "MinSegments": "1",
+            "BreakOnNonKeyFrames": "True"
+        ]
+        return endpoint("/Videos/\(itemId)/master.m3u8", query: q)
+    }
+
+    public func playbackURL(
+        itemId: String,
+        mediaSourceId: String,
+        container: String,
+        supportsDirectPlay: Bool,
+        transcodingURL: String?,
+        playSessionId: String
+    ) -> URL? {
+        let c = container.lowercased()
+        let directContainer = c.contains("mp4") || c.contains("m4v") || c.contains("mov")
+        if supportsDirectPlay && directContainer,
+           let u = directStreamURL(itemId: itemId, mediaSourceId: mediaSourceId, playSessionId: playSessionId) {
+            return u
+        }
+        if let t = transcodingURL, !t.isEmpty {
+            var s = t
+            if !s.contains("api_key=") {
+                s += (s.contains("?") ? "&" : "?") + "api_key=\(session.token)"
+            }
+            if s.hasPrefix("http://") || s.hasPrefix("https://") { return URL(string: s) }
+            return URL(string: veleNormalizeBase(baseURL) + (s.hasPrefix("/") ? s : "/" + s))
+        }
+        if directContainer,
+           let u = directStreamURL(itemId: itemId, mediaSourceId: mediaSourceId, playSessionId: playSessionId) {
+            return u
+        }
+        return hlsURL(itemId: itemId, mediaSourceId: mediaSourceId, playSessionId: playSessionId)
+    }
+
+    public func reportStart(itemId: String, mediaSourceId: String, playSessionId: String, positionTicks: Int64) async {
+        let body: [String: Any] = [
+            "ItemId": itemId,
+            "MediaSourceId": mediaSourceId,
+            "PlaySessionId": playSessionId,
+            "PositionTicks": positionTicks,
+            "IsPaused": false,
+            "IsMuted": false,
+            "CanSeek": true,
+            "PlayMethod": "DirectPlay",
+            "RepeatMode": "RepeatNone"
+        ]
+        _ = try? await request("POST", "/Sessions/Playing", body: body)
+    }
+
+    public func reportProgress(
+        itemId: String,
+        mediaSourceId: String,
+        playSessionId: String,
+        positionTicks: Int64,
+        isPaused: Bool
+    ) async {
+        let body: [String: Any] = [
+            "ItemId": itemId,
+            "MediaSourceId": mediaSourceId,
+            "PlaySessionId": playSessionId,
+            "PositionTicks": positionTicks,
+            "IsPaused": isPaused,
+            "IsMuted": false,
+            "CanSeek": true,
+            "PlayMethod": "DirectPlay",
+            "EventName": "TimeUpdate"
+        ]
+        _ = try? await request("POST", "/Sessions/Playing/Progress", body: body)
+    }
+
+    public func reportStopped(itemId: String, mediaSourceId: String, playSessionId: String, positionTicks: Int64) async {
+        let body: [String: Any] = [
+            "ItemId": itemId,
+            "MediaSourceId": mediaSourceId,
+            "PlaySessionId": playSessionId,
+            "PositionTicks": positionTicks
+        ]
+        _ = try? await request("POST", "/Sessions/Playing/Stopped", body: body)
+    }
+}

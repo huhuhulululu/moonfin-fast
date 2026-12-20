@@ -14,6 +14,7 @@ APPS_DIR="$TMP_ROOT/Applications"
 PROD_APP="$APPS_DIR/Vele.app"
 NEXT_APP="$APPS_DIR/Vele-next.app"
 PREV_APP="$APPS_DIR/Vele.prev.app"
+export VELE_PREV_APP="$PREV_APP"
 ACCEPT_DIR="$TMP_ROOT/accept"
 ACCEPT_RESULT="$ACCEPT_DIR/accept-result.json"
 STUB_PATH_DIR="$TMP_ROOT/stub-path"
@@ -117,6 +118,24 @@ if PATH="$STUB_PATH_DIR:$PATH" \
 fi
 assert_prod_untouched "deploy-next same-path guard"
 
+reject_deploy() {
+  if PATH="$STUB_PATH_DIR:$PATH" STUB_BIN_DIR="$STUB_BIN_DIR" \
+     VELE_APP="$1" VELE_NEXT_APP="$2" "$REPO_ROOT/scripts/deploy-next.sh" 2>/dev/null; then
+    echo 'FAIL: deploy accepted overlapping bundles' >&2
+    exit 1
+  fi
+  assert_prod_untouched 'overlapping bundles'
+}
+reject_deploy "$PROD_APP" "$PROD_APP/Contents/Nested.app"
+mkdir "$PROD_APP/Contents/Nested.app"
+reject_deploy "$PROD_APP/Contents/Nested.app" "$PROD_APP"
+reject_deploy "$APPS_DIR/Fresh.app" "$APPS_DIR/fresh.app"
+ln -s "$APPS_DIR" "$TMP_ROOT/alias"
+reject_deploy "$PROD_APP" "$TMP_ROOT/alias/Vele.app"
+if [[ "$APPS_DIR/vele.app" -ef "$PROD_APP" ]]; then
+  reject_deploy "$PROD_APP" "$APPS_DIR/vele.app"
+fi
+
 # 2. promote.sh refuses when pass=false and leaves VELE_APP untouched
 cat > "$ACCEPT_RESULT" <<EOF
 {
@@ -194,10 +213,37 @@ cat > "$ACCEPT_RESULT" <<EOF
 }
 EOF
 
-VELE_APP="$PROD_APP" \
-VELE_NEXT_APP="$NEXT_APP" \
-VELE_ACCEPT_RESULT="$ACCEPT_RESULT" \
-  "$REPO_ROOT/scripts/promote.sh"
+export VELE_APP="$PROD_APP" VELE_NEXT_APP="$NEXT_APP" VELE_ACCEPT_RESULT="$ACCEPT_RESULT"
+for backup in "$PROD_APP/Contents/Backup.app" "$TMP_ROOT/alias/Vele.app" "$NEXT_APP"; do
+  if VELE_PREV_APP="$backup" "$REPO_ROOT/scripts/promote.sh" 2>/dev/null; then
+    echo 'FAIL: promotion accepted overlapping backup' >&2
+    exit 1
+  fi
+  assert_prod_untouched 'overlapping backup'
+done
+if [[ "$APPS_DIR/vele.app" -ef "$PROD_APP" ]]; then
+  if VELE_PREV_APP="$APPS_DIR/vele.app" "$REPO_ROOT/scripts/promote.sh" 2>/dev/null; then
+    exit 1
+  fi
+  assert_prod_untouched 'case alias backup'
+fi
+
+# Replace the candidate between validation and copying.
+cat > "$STUB_PATH_DIR/cp" <<'EOF'
+#!/bin/sh
+set -eu
+printf 'changed\n' > "$VELE_NEXT_APP/Contents/MacOS/Vele"
+exec /bin/cp "$@"
+EOF
+chmod +x "$STUB_PATH_DIR/cp"
+if PATH="$STUB_PATH_DIR:$PATH" "$REPO_ROOT/scripts/promote.sh" 2>/dev/null; then
+  echo 'FAIL: installed an unverified staged copy' >&2
+  exit 1
+fi
+grep -qx 'changed' "$NEXT_APP/Contents/MacOS/Vele"
+assert_prod_untouched 'candidate changed during copy'
+cp "$STUB_BIN_DIR/Vele" "$NEXT_APP/Contents/MacOS/Vele"
+"$REPO_ROOT/scripts/promote.sh"
 
 if [ "$(sha256_file "$PROD_APP/Contents/MacOS/Vele")" != "$EXPECTED_NEXT_SHA" ]; then
   echo "FAIL (promote success): VELE_APP binary was not replaced with next binary" >&2

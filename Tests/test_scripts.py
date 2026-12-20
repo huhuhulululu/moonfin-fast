@@ -137,6 +137,20 @@ class ScriptTests(unittest.TestCase):
                 self.assertNotEqual(bundle(invalid), 0)
                 self.assertTrue(other.is_dir() and link.is_symlink() and regular.is_file())
 
+    def test_promote_gate_script(self):
+        result = subprocess.run(
+            ["bash", str(TESTS / "scripts" / "promote_gate_test.sh")],
+            cwd=TESTS.parent,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"promote_gate_test.sh failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

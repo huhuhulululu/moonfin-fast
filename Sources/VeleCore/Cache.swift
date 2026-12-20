@@ -1,5 +1,29 @@
 import Foundation
 
+package final class InFlightDownloads<Output> {
+    private let lock = NSLock()
+    private var tasks: [String: Task<Output, Never>] = [:]
+
+    package init() {}
+
+    package func task(for key: String, download: @escaping @Sendable () async -> Output) -> Task<Output, Never> {
+        lock.withLock {
+            if let existing = tasks[key] { return existing }
+            let task = Task { await download() }
+            tasks[key] = task
+            return task
+        }
+    }
+
+    package func finish(_ task: Task<Output, Never>, for key: String) {
+        lock.withLock {
+            // A slower waiter can resume after a retry has taken the same key.
+            guard tasks[key] == task else { return }
+            tasks[key] = nil
+        }
+    }
+}
+
 public final class VeleCache {
     public static let shared = VeleCache()
     private let fm = FileManager.default

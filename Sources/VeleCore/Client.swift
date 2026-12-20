@@ -6,11 +6,13 @@ import FoundationNetworking
 public final class VeleClient {
     public let baseURL: URL
     public let session: VeleSession
+    private let deviceId: String?
     private let http: URLSession
 
-    public init(baseURL: URL, session: VeleSession) {
+    public init(baseURL: URL, session: VeleSession, deviceId: String? = nil) {
         self.baseURL = baseURL
         self.session = session
+        self.deviceId = deviceId
         let cfg = URLSessionConfiguration.default
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.timeoutIntervalForRequest = 8
@@ -35,7 +37,7 @@ public final class VeleClient {
         guard let url = endpoint(path, query: query) else { throw VeleError.badURL(path) }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.setValue(veleAuthHeader(token: session.token), forHTTPHeaderField: "Authorization")
+        req.setValue(veleAuthHeader(token: session.token, deviceId: deviceId), forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -50,14 +52,14 @@ public final class VeleClient {
         return try JSONSerialization.jsonObject(with: data)
     }
 
-    public static func publicInfo(baseURL: URL) async throws -> [String: Any] {
+    public static func publicInfo(baseURL: URL, deviceId: String? = nil) async throws -> [String: Any] {
         guard var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw VeleError.badURL(baseURL.absoluteString) }
         var p = comp.path
         if p.hasSuffix("/") { p.removeLast() }
         comp.path = p + "/System/Info/Public"
         guard let url = comp.url else { throw VeleError.badURL(baseURL.absoluteString) }
         var req = URLRequest(url: url)
-        req.setValue(veleAuthHeader(token: nil), forHTTPHeaderField: "Authorization")
+        req.setValue(veleAuthHeader(token: nil, deviceId: deviceId), forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode) else {
             throw VeleError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "")
@@ -65,7 +67,9 @@ public final class VeleClient {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
     }
 
-    public static func login(baseURL: URL, username: String, password: String) async throws -> VeleSession {
+    public static func login(
+        baseURL: URL, username: String, password: String, deviceId: String? = nil
+    ) async throws -> VeleSession {
         guard var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw VeleError.badURL(baseURL.absoluteString) }
         var p = comp.path
         if p.hasSuffix("/") { p.removeLast() }
@@ -75,7 +79,7 @@ public final class VeleClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue(veleAuthHeader(token: nil), forHTTPHeaderField: "Authorization")
+        req.setValue(veleAuthHeader(token: nil, deviceId: deviceId), forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["Username": username, "Pw": password])
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
@@ -91,7 +95,8 @@ public final class VeleClient {
         let userName = (user["Name"] as? String) ?? username
         let serverId = (j["ServerId"] as? String) ?? ""
         var serverName = baseURL.host ?? baseURL.absoluteString
-        if let info = try? await publicInfo(baseURL: baseURL), let n = info["ServerName"] as? String, !n.isEmpty {
+        if let info = try? await publicInfo(baseURL: baseURL, deviceId: deviceId),
+           let n = info["ServerName"] as? String, !n.isEmpty {
             serverName = n
         }
         return VeleSession(

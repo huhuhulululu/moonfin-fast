@@ -29,14 +29,19 @@ open Vele.app
    - 若直连流发生 302 跳转，先由 URLSession 跟到最终地址再交给 ffmpeg，避免 Range 请求异常。
    - 关闭时 terminate ffmpeg、删临时目录；续播位置按 `-ss` 起点 + 当前时间上报 `/Sessions/Playing/Stopped`。
 
+## 安全说明
+
+播放器的临时 HLS 服务仅监听 IPv4 回环地址 `127.0.0.1`，只有本机进程能读取分片。若无法绑定该地址，服务将启动失败。
+
 ## 测试
 
-`Tests/mock_jellyfin.py` 是本地 Jellyfin/Emby mock 服务器，`Tests/VeleCoreTests` 是 XCTest 测试集。
+`Tests/mock_jellyfin.py` 是本地 Jellyfin/Emby mock 服务器，`Tests/VeleCoreTests` 与 `Tests/VelePlayerTests` 是 XCTest 测试集。
 
 ```bash
 python3 Tests/run_core_tests.py
+swift test --filter VelePlayerTests
 ```
 
 `Tests/run_core_tests.py` 会在空闲本地端口启动 mock 服务器、等待就绪后执行 `swift test`，并在退出前按 PID 清理 mock 进程。
 
-CI 见 `.github/workflows/ci.yml`：`macos-15` 上执行 release 构建与 `scripts/bundle.sh` 打包，`ubuntu-latest` 上运行 `python3 Tests/run_core_tests.py`。
+CI 见 `.github/workflows/ci.yml`：`macos-15` 上执行 release 构建、`scripts/bundle.sh` 打包与 `swift test --filter VelePlayerTests`，`ubuntu-latest` 上运行 `python3 Tests/run_core_tests.py`。

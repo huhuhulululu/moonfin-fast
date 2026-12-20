@@ -12,7 +12,12 @@ struct MediaCard: View {
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .bottomLeading) {
-                    RemoteImage(url: state.cardImageURL(for: item), maxPixel: 360)
+                    RemoteImage(
+                        url: state.cardImageURL(for: item),
+                        maxPixel: 360,
+                        placeholderTitle: item.name,
+                        placeholderSystemImage: RemoteImage.symbolName(for: item.type)
+                    )
                         .frame(width: 176, height: 264)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     if let p = item.playedPercentage, p > 0, p < 100 {

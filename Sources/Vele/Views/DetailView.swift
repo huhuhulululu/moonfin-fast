@@ -13,11 +13,21 @@ struct DetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                RemoteImage(url: state.imageURL(for: item, type: "Backdrop"), maxPixel: 1400)
+                RemoteImage(
+                    url: state.imageURL(for: item, type: "Backdrop"),
+                    maxPixel: 1400,
+                    placeholderTitle: item.name,
+                    placeholderSystemImage: RemoteImage.symbolName(for: item.type)
+                )
                     .frame(height: 260)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 HStack(alignment: .top, spacing: 18) {
-                    RemoteImage(url: state.cardImageURL(for: item), maxPixel: 480)
+                    RemoteImage(
+                        url: state.cardImageURL(for: item),
+                        maxPixel: 480,
+                        placeholderTitle: item.name,
+                        placeholderSystemImage: RemoteImage.symbolName(for: item.type)
+                    )
                         .frame(width: 200, height: 300)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     VStack(alignment: .leading, spacing: 10) {

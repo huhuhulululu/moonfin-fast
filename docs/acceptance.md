@@ -134,6 +134,8 @@ Runs `$VELE_NEXT_APP/Contents/MacOS/Vele` with `--selftest` and `--snapshot`, co
 
 The selftest PID must match the launched process. The SHA-256 recorded at app startup must match the candidate binary both before launch and after exit. A failed log query or malformed log record fails the layout check.
 
+Pass requires a fresh, non-empty, decodable PNG snapshot written by the current run; absent, empty, malformed, symlinked, or stale snapshots (including files left from an earlier run or older than the run start) fail closed. All output paths (`VELE_ACCEPT_RESULT`, `VELE_SELFTEST_JSON`, `VELE_SNAPSHOT_PNG`) must stay inside `VELE_ACCEPT_DIR` without symlink traversal, and `accept.sh` removes only those verified owned outputs before checking the binary so early failures (such as a missing or non-executable binary) never leave a stale pass or delete unrelated files. Candidate execution is bounded relative to `SELFTEST_TIMEOUT`; on timeout `accept.sh` terminates or kills only the child process it started and exits non-zero.
+
 ### `scripts/promote.sh`
 
 Validates `accept-result.json` (either passed as `$1` or via `$VELE_ACCEPT_RESULT` / `$VELE_ACCEPT_DIR/accept-result.json`):
@@ -152,6 +154,7 @@ If any check fails, `promote.sh` exits non-zero before moving the installed bund
 | `MAX_FAILED_IMAGES` | `0` | `sum(home.rows[*].failedImages) <= MAX_FAILED_IMAGES`. |
 | `MAX_LAYOUT_CONFLICTS` | `0` | Unified log AppKit Layout constraint conflicts for the app PID `<= MAX_LAYOUT_CONFLICTS`. |
 | `MAX_FIRST_PAINT_MS` | *(unset)* | When set, requires `0 <= timing.firstPaintMs <= MAX_FIRST_PAINT_MS`. |
-| *(fixed)* | `0` | App exits with status `0`. |
+| *(fixed)* | `0` | App exits with status `0` within the bounded timeout. |
+| *(fixed)* | `PNG` | Snapshot is a fresh, non-empty, decodable PNG written during this run. |
 | *(fixed)* | `true` | `window.visible == true`. |
 | *(fixed)* | `1` | `home.rows.length >= 1`. |

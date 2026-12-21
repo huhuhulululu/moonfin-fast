@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import VeleCore
 
@@ -7,14 +8,24 @@ final class HomeSearchCoordinator: ObservableObject {
 
     private weak var boundAppState: AppState?
     private var flow: HomeSearchFlow<VeleItem>?
+    private var sessionCancellable: AnyCancellable?
 
     func bind(appState: AppState) {
         if boundAppState === appState, flow != nil {
+            if sessionCancellable == nil {
+                observeSession(of: appState)
+            }
+            handleSessionChange(to: HomeSearchSessionKey(session: appState.session))
             return
         }
+        sessionCancellable?.cancel()
+        sessionCancellable = nil
         flow?.cancelAll()
         boundAppState = appState
         flow = HomeSearchFlow<VeleItem>(
+            currentSession: { [weak appState] in
+                HomeSearchSessionKey(session: appState?.session)
+            },
             onStateChange: { [weak self] newState in
                 self?.searchState = newState
             },
@@ -34,6 +45,28 @@ final class HomeSearchCoordinator: ObservableObject {
                 await appState?.refresh()
             }
         )
+        observeSession(of: appState)
+    }
+
+    private func observeSession(of appState: AppState) {
+        sessionCancellable?.cancel()
+        sessionCancellable = appState.$session
+            .dropFirst()
+            .sink { [weak self] newSession in
+                self?.handleSessionChange(to: HomeSearchSessionKey(session: newSession))
+            }
+    }
+
+    func handleSessionChange(to sessionKey: HomeSearchSessionKey?) {
+        if flow?.syncSession(sessionKey) == true {
+            HomeWindowSearchFocus.endToolbarSearchInteraction()
+        }
+    }
+
+    func deactivate() {
+        sessionCancellable?.cancel()
+        sessionCancellable = nil
+        flow?.cancelAll()
     }
 
     var queryBinding: Binding<String> {
@@ -127,14 +160,14 @@ struct HomeNavigation<Content: View>: View {
         .onChange(of: coordinator.searchState.focusRevision) { _, _ in
             HomeWindowSearchFocus.focusToolbarSearchField()
         }
-        .onChange(of: state.session?.userId) { _, _ in
-            coordinator.cancelAll()
+        .onChange(of: HomeSearchSessionKey(session: state.session)) { _, newSessionKey in
+            coordinator.handleSessionChange(to: newSessionKey)
         }
         .onAppear {
             coordinator.bind(appState: state)
         }
         .onDisappear {
-            coordinator.cancelAll()
+            coordinator.deactivate()
         }
     }
 }

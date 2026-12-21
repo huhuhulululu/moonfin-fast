@@ -1047,6 +1047,58 @@ final class HomeLoaderTests: XCTestCase {
     // MARK: - F2: Separate ownership of home errors and unrelated errors
 
     func testF2_UnrelatedErrorSurvivesInFlightSnapshotsAndRefreshFinish() async throws {
+        try await runF2_UnrelatedErrorSurvivesInFlightSnapshotsAndRefreshFinish(
+            holdConsumerUntilRefreshCompletes: false
+        )
+    }
+
+    func testF2_UnrelatedErrorSurvivesInFlightSnapshotsAndRefreshFinish_ConsumerHeldUntilRefreshCompletes() async throws {
+        try await runF2_UnrelatedErrorSurvivesInFlightSnapshotsAndRefreshFinish(
+            holdConsumerUntilRefreshCompletes: true
+        )
+    }
+
+    func testF2_MissingTerminalSnapshotFailsBoundedDeliveryWait() async throws {
+        let session = makeSession()
+        let (stream, continuation) = AsyncStream<VeleHomeSnapshot>.makeStream()
+        let collector = SnapshotCollector(stream: stream)
+        defer {
+            continuation.finish()
+            collector.stop()
+        }
+
+        let inFlight = VeleHomeSnapshot(
+            generation: 1,
+            session: session,
+            rows: [VeleHomeRow(id: "nextup", title: "接下来", items: [makeItem(id: "n1", type: "Episode")])],
+            libraries: [],
+            isLoading: true,
+            fromCache: false,
+            errorMessage: nil
+        )
+        continuation.yield(inFlight)
+        _ = try await collector.waitForDeliveryCount(
+            generation: 1,
+            targetCount: 1,
+            timeoutNanoseconds: 1_000_000_000
+        )
+
+        do {
+            _ = try await collector.waitForDeliveryCount(
+                generation: 1,
+                targetCount: 2,
+                timeoutNanoseconds: 50_000_000
+            )
+            XCTFail("Expected bounded delivery wait to fail explicitly when terminal snapshot is missing")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, "HomeLoaderTests")
+            XCTAssertEqual(error.code, 5)
+        }
+    }
+
+    private func runF2_UnrelatedErrorSurvivesInFlightSnapshotsAndRefreshFinish(
+        holdConsumerUntilRefreshCompletes: Bool
+    ) async throws {
         let (cache, root) = makeTempCache()
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -1057,8 +1109,11 @@ final class HomeLoaderTests: XCTestCase {
         let resumeGate = AsyncGate<[VeleItem]>()
         let nextUpGate = AsyncGate<[VeleItem]>()
         let latestGate = AsyncGate<[VeleItem]>()
+        let consumerHold = AsyncGate<Void>()
+        let armHold = AtomicFlag()
         defer {
             Task {
+                await consumerHold.releaseIfNeeded(.success(()))
                 await viewsGate.releaseIfNeeded(.success([lib1]))
                 await resumeGate.releaseIfNeeded(.success([]))
                 await nextUpGate.releaseIfNeeded(.success([]))
@@ -1074,7 +1129,11 @@ final class HomeLoaderTests: XCTestCase {
         )
 
         let controller = VeleHomeController(cache: cache)
-        let collector = SnapshotCollector(stream: controller.snapshots())
+        let collector = SnapshotCollector(stream: controller.snapshots()) {
+            if holdConsumerUntilRefreshCompletes && armHold.isSet {
+                _ = try? await consumerHold.wait()
+            }
+        }
         defer { collector.stop() }
 
         var state = VeleHomeState()
@@ -1107,8 +1166,44 @@ final class HomeLoaderTests: XCTestCase {
         XCTAssertEqual(state.otherError, "无法构造播放地址")
         XCTAssertEqual(state.errorText, "无法构造播放地址")
 
+        let refreshGeneration = initial.generation
+        let snapshotsBeforeFinalRow = await collector.allSnapshots()
+            .filter { $0.generation == refreshGeneration }
+            .count
+        if holdConsumerUntilRefreshCompletes {
+            armHold.set()
+        }
         await resumeGate.release(.success([makeItem(id: "r1")]))
         await controller.waitForCurrentRefresh()
+
+        if holdConsumerUntilRefreshCompletes {
+            let preWaitCount = await collector.allSnapshots()
+                .filter { $0.generation == refreshGeneration }
+                .count
+            XCTAssertEqual(
+                preWaitCount,
+                snapshotsBeforeFinalRow,
+                "Consumer must remain held until after producer completes refresh"
+            )
+        }
+
+        // Synchronize on delivery of the post-resume (terminal) snapshot for this refresh
+        // without inspecting row, order, loading, or error fields in the wait predicate.
+        let releaseHoldOnWait: (@Sendable () -> Void)?
+        if holdConsumerUntilRefreshCompletes {
+            releaseHoldOnWait = {
+                Task {
+                    await consumerHold.release(.success(()))
+                }
+            }
+        } else {
+            releaseHoldOnWait = nil
+        }
+        _ = try await collector.waitForDeliveryCount(
+            generation: refreshGeneration,
+            targetCount: snapshotsBeforeFinalRow + 1,
+            onWaitStarted: releaseHoldOnWait
+        )
 
         for snap in await collector.allSnapshots() {
             state.applySnapshot(snap, isCurrentGeneration: controller.isCurrentGeneration(snap.generation))
@@ -1486,9 +1581,36 @@ private actor CountdownLatch {
     }
 }
 
+private final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var isSet: Bool {
+        lock.withLock { flag }
+    }
+
+    func set() {
+        lock.withLock { flag = true }
+    }
+}
+
 private actor SnapshotBuffer {
+    private struct CountWaiter {
+        let id: UUID
+        let generation: UInt64
+        let targetCount: Int
+        let continuation: CheckedContinuation<[VeleHomeSnapshot], Error>
+    }
+
     private var snapshots: [VeleHomeSnapshot] = []
     private var waiters: [(UUID, @Sendable (VeleHomeSnapshot) -> Bool, CheckedContinuation<VeleHomeSnapshot, Error>)] = []
+    private var countWaiters: [CountWaiter] = []
+
+    private func deliveryCount(for generation: UInt64) -> Int {
+        snapshots.reduce(into: 0) { count, s in
+            if s.generation == generation { count += 1 }
+        }
+    }
 
     func append(_ snap: VeleHomeSnapshot) {
         snapshots.append(snap)
@@ -1501,9 +1623,124 @@ private actor SnapshotBuffer {
             }
         }
         waiters = remaining
+
+        var remainingCount: [CountWaiter] = []
+        for entry in countWaiters {
+            if deliveryCount(for: entry.generation) >= entry.targetCount {
+                entry.continuation.resume(returning: snapshots)
+            } else {
+                remainingCount.append(entry)
+            }
+        }
+        countWaiters = remainingCount
     }
 
     func all() -> [VeleHomeSnapshot] { snapshots }
+
+    func waitForDeliveryCount(
+        generation: UInt64,
+        targetCount: Int,
+        timeoutNanoseconds: UInt64 = 5_000_000_000,
+        onWaitStarted: (@Sendable () -> Void)? = nil
+    ) async throws -> [VeleHomeSnapshot] {
+        if deliveryCount(for: generation) >= targetCount {
+            return snapshots
+        }
+        let waiterId = UUID()
+        return try await withThrowingTaskGroup(of: [VeleHomeSnapshot].self) { group in
+            group.addTask {
+                try await self.registerCountWaiter(
+                    id: waiterId,
+                    generation: generation,
+                    targetCount: targetCount,
+                    onWaitStarted: onWaitStarted
+                )
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                let error = await self.failCountWaiterOnTimeout(
+                    id: waiterId,
+                    generation: generation,
+                    targetCount: targetCount
+                )
+                throw error
+            }
+            guard let first = try await group.next() else {
+                throw NSError(domain: "HomeLoaderTests", code: 6)
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func registerCountWaiter(
+        id: UUID,
+        generation: UInt64,
+        targetCount: Int,
+        onWaitStarted: (@Sendable () -> Void)?
+    ) async throws -> [VeleHomeSnapshot] {
+        try await withTaskCancellationHandler {
+            try await self.registerCountWaiterInner(
+                id: id,
+                generation: generation,
+                targetCount: targetCount,
+                onWaitStarted: onWaitStarted
+            )
+        } onCancel: {
+            Task {
+                await self.failCountWaiter(id: id, error: CancellationError())
+            }
+        }
+    }
+
+    private func registerCountWaiterInner(
+        id: UUID,
+        generation: UInt64,
+        targetCount: Int,
+        onWaitStarted: (@Sendable () -> Void)?
+    ) async throws -> [VeleHomeSnapshot] {
+        try Task.checkCancellation()
+        if deliveryCount(for: generation) >= targetCount {
+            return snapshots
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            if Task.isCancelled {
+                cont.resume(throwing: CancellationError())
+                return
+            }
+            if deliveryCount(for: generation) >= targetCount {
+                cont.resume(returning: snapshots)
+            } else {
+                countWaiters.append(CountWaiter(
+                    id: id,
+                    generation: generation,
+                    targetCount: targetCount,
+                    continuation: cont
+                ))
+                onWaitStarted?()
+            }
+        }
+    }
+
+    private func failCountWaiterOnTimeout(
+        id: UUID,
+        generation: UInt64,
+        targetCount: Int
+    ) -> NSError {
+        let received = deliveryCount(for: generation)
+        let error = NSError(domain: "HomeLoaderTests", code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "Timed out waiting for \(targetCount) VeleHomeSnapshot deliveries for generation \(generation) (received \(received))"
+        ])
+        failCountWaiter(id: id, error: error)
+        return error
+    }
+
+    private func failCountWaiter(id: UUID, error: Error) {
+        if let idx = countWaiters.firstIndex(where: { $0.id == id }) {
+            let entry = countWaiters.remove(at: idx)
+            entry.continuation.resume(throwing: error)
+        }
+    }
 
     func waitForFirst(
         matching predicate: @escaping @Sendable (VeleHomeSnapshot) -> Bool,
@@ -1560,10 +1797,16 @@ private final class SnapshotCollector: @unchecked Sendable {
     private let buffer = SnapshotBuffer()
     private let task: Task<Void, Never>
 
-    init(stream: AsyncStream<VeleHomeSnapshot>) {
+    init(
+        stream: AsyncStream<VeleHomeSnapshot>,
+        beforeAppend: (@Sendable () async -> Void)? = nil
+    ) {
         let buffer = self.buffer
         self.task = Task {
             for await snap in stream {
+                if let beforeAppend {
+                    await beforeAppend()
+                }
                 await buffer.append(snap)
             }
         }
@@ -1573,6 +1816,20 @@ private final class SnapshotCollector: @unchecked Sendable {
         matching predicate: @escaping @Sendable (VeleHomeSnapshot) -> Bool
     ) async throws -> VeleHomeSnapshot {
         try await buffer.waitForFirst(matching: predicate)
+    }
+
+    func waitForDeliveryCount(
+        generation: UInt64,
+        targetCount: Int,
+        timeoutNanoseconds: UInt64 = 5_000_000_000,
+        onWaitStarted: (@Sendable () -> Void)? = nil
+    ) async throws -> [VeleHomeSnapshot] {
+        try await buffer.waitForDeliveryCount(
+            generation: generation,
+            targetCount: targetCount,
+            timeoutNanoseconds: timeoutNanoseconds,
+            onWaitStarted: onWaitStarted
+        )
     }
 
     func allSnapshots() async -> [VeleHomeSnapshot] {

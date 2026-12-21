@@ -11,7 +11,6 @@ struct RootView: View {
                 HomeView()
             }
         }
-        .frame(minWidth: 1040, minHeight: 680)
-        .preferredColorScheme(.dark)
+        .frame(minWidth: 720, minHeight: 520)
     }
 }

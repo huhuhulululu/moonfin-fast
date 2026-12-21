@@ -24,9 +24,10 @@ package final class InFlightDownloads<Output> {
     }
 }
 
-public final class VeleCache {
+public final class VeleCache: @unchecked Sendable {
     public static let shared = VeleCache()
     private let fm = FileManager.default
+    private let lock = NSLock()
     public let root: URL
 
     public init(root: URL? = nil) {
@@ -40,21 +41,50 @@ public final class VeleCache {
         try? fm.createDirectory(at: self.root, withIntermediateDirectories: true)
     }
 
+    private func sessionKey(_ session: VeleSession) -> String {
+        veleHash("\(session.serverURL)\u{1F}\(session.serverId)\u{1F}\(session.userId)")
+    }
+
     private func homeFile(_ session: VeleSession) -> URL {
-        root.appendingPathComponent("home_\(session.serverId)_\(session.userId).json")
+        root.appendingPathComponent("home_\(sessionKey(session)).json")
+    }
+
+    private func librariesFile(_ session: VeleSession) -> URL {
+        root.appendingPathComponent("libraries_\(sessionKey(session)).json")
     }
 
     public func loadHome(session: VeleSession) -> [VeleHomeRow]? {
-        guard let data = try? Data(contentsOf: homeFile(session)) else { return nil }
-        return try? JSONDecoder().decode([VeleHomeRow].self, from: data)
+        lock.withLock {
+            guard let data = try? Data(contentsOf: homeFile(session)) else { return nil }
+            return try? JSONDecoder().decode([VeleHomeRow].self, from: data)
+        }
     }
 
     public func saveHome(_ rows: [VeleHomeRow], session: VeleSession) {
-        guard let data = try? JSONEncoder().encode(rows) else { return }
-        try? data.write(to: homeFile(session), options: .atomic)
+        lock.withLock {
+            guard let data = try? JSONEncoder().encode(rows) else { return }
+            try? data.write(to: homeFile(session), options: .atomic)
+        }
+    }
+
+    public func loadLibraries(session: VeleSession) -> [VeleItem]? {
+        lock.withLock {
+            guard let data = try? Data(contentsOf: librariesFile(session)) else { return nil }
+            return try? JSONDecoder().decode([VeleItem].self, from: data)
+        }
+    }
+
+    public func saveLibraries(_ libraries: [VeleItem], session: VeleSession) {
+        lock.withLock {
+            guard let data = try? JSONEncoder().encode(libraries) else { return }
+            try? data.write(to: librariesFile(session), options: .atomic)
+        }
     }
 
     public func clear(session: VeleSession) {
-        try? fm.removeItem(at: homeFile(session))
+        lock.withLock {
+            try? fm.removeItem(at: homeFile(session))
+            try? fm.removeItem(at: librariesFile(session))
+        }
     }
 }

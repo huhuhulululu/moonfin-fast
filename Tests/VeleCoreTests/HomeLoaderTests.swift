@@ -901,6 +901,149 @@ final class HomeLoaderTests: XCTestCase {
         XCTAssertEqual(cache.loadHome(session: sessionB)?.flatMap { $0.items.map(\.id) }, ["b-item"])
     }
 
+    // MARK: - R1: Exact on-disk filename match for legacy logout deletion
+
+    func testR1_CaseVariantSessionNeverDeletesOtherAccountLegacyCache() throws {
+        let fm = FileManager.default
+        let cacheRoot = fm.temporaryDirectory
+            .appendingPathComponent("vele-r1-live-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: cacheRoot) }
+
+        let cache = VeleCache(root: cacheRoot)
+
+        let sessionLower = makeSession(serverId: "ab", userId: "cd", serverURL: "https://a.example.invalid")
+        let sessionUpper = makeSession(serverId: "AB", userId: "CD", serverURL: "https://b.example.invalid")
+        let sessionMixed = makeSession(serverId: "Ab", userId: "Cd", serverURL: "https://c.example.invalid")
+
+        let legacyLower = cacheRoot.appendingPathComponent("home_ab_cd.json", isDirectory: false)
+        try Data("[]".utf8).write(to: legacyLower)
+
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "lower-item")])], session: sessionLower)
+        cache.saveLibraries([makeLibrary(id: "lib-lower", name: "Lower")], session: sessionLower)
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "upper-item")])], session: sessionUpper)
+        cache.saveLibraries([makeLibrary(id: "lib-upper", name: "Upper")], session: sessionUpper)
+
+        // Clearing a case-variant session (AB/CD or Ab/Cd) must remove only its own hashed caches
+        // and must NEVER delete another account's home_ab_cd.json on case-insensitive volumes.
+        cache.clear(session: sessionUpper)
+        XCTAssertNil(cache.loadHome(session: sessionUpper))
+        XCTAssertNil(cache.loadLibraries(session: sessionUpper))
+        XCTAssertTrue(fm.fileExists(atPath: legacyLower.path), "Clearing AB/CD must not delete home_ab_cd.json")
+        XCTAssertEqual(try legacyLower.resourceValues(forKeys: [.nameKey]).name, "home_ab_cd.json")
+        XCTAssertEqual(cache.loadHome(session: sessionLower)?.flatMap { $0.items.map(\.id) }, ["lower-item"])
+        XCTAssertEqual(cache.loadLibraries(session: sessionLower)?.map(\.id), ["lib-lower"])
+
+        cache.clear(session: sessionMixed)
+        XCTAssertTrue(fm.fileExists(atPath: legacyLower.path), "Clearing Ab/Cd must not delete home_ab_cd.json")
+
+        // Clearing the exact matching session (ab/cd) removes its own legacy file.
+        cache.clear(session: sessionLower)
+        XCTAssertFalse(fm.fileExists(atPath: legacyLower.path), "Clearing exact session ab/cd must remove home_ab_cd.json")
+        XCTAssertNil(cache.loadHome(session: sessionLower))
+        XCTAssertNil(cache.loadLibraries(session: sessionLower))
+
+        // Mixed-case legacy file on disk: only the byte-identical mixed-case session may remove it.
+        let legacyMixed = cacheRoot.appendingPathComponent("home_Ab_Cd.json", isDirectory: false)
+        try Data("[]".utf8).write(to: legacyMixed)
+
+        cache.clear(session: sessionLower)
+        XCTAssertTrue(fm.fileExists(atPath: legacyMixed.path), "Clearing ab/cd must not delete home_Ab_Cd.json")
+
+        cache.clear(session: sessionUpper)
+        XCTAssertTrue(fm.fileExists(atPath: legacyMixed.path), "Clearing AB/CD must not delete home_Ab_Cd.json")
+
+        cache.clear(session: sessionMixed)
+        XCTAssertFalse(fm.fileExists(atPath: legacyMixed.path), "Clearing exact session Ab/Cd must remove home_Ab_Cd.json")
+    }
+
+    func testR1_CaseVariantCollisionSimulatedCaseInsensitiveLookupNeverDeletesOtherAccount() throws {
+        let fm = FileManager.default
+        let cacheRoot = fm.temporaryDirectory
+            .appendingPathComponent("vele-r1-sim-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: cacheRoot) }
+
+        final class PathRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func record(_ name: String) { lock.withLock { items.append(name) } }
+            func snapshot() -> [String] { lock.withLock { items } }
+        }
+        let recorder = PathRecorder()
+
+        @Sendable func resolveCaseInsensitive(_ url: URL) -> (actualURL: URL, onDiskName: String)? {
+            let parent = url.deletingLastPathComponent()
+            let target = url.lastPathComponent
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path),
+                  let matched = entries.first(where: { $0.lowercased() == target.lowercased() }) else {
+                return nil
+            }
+            return (parent.appendingPathComponent(matched, isDirectory: false), matched)
+        }
+
+        let simulatedOps = VeleCache.LegacyFileOps(
+            isRegularFile: { url in
+                guard let resolved = resolveCaseInsensitive(url),
+                      let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.actualURL.path),
+                      (attrs[.type] as? FileAttributeType) == .typeRegular else {
+                    return false
+                }
+                return true
+            },
+            onDiskName: { url in
+                resolveCaseInsensitive(url)?.onDiskName
+            },
+            removeItem: { url in
+                if let resolved = resolveCaseInsensitive(url) {
+                    recorder.record(resolved.actualURL.lastPathComponent)
+                    try? FileManager.default.removeItem(at: resolved.actualURL)
+                }
+            }
+        )
+
+        let cache = VeleCache(root: cacheRoot, legacyFileOps: simulatedOps)
+
+        let sessionLower = makeSession(serverId: "ab", userId: "cd", serverURL: "https://a.example.invalid")
+        let sessionUpper = makeSession(serverId: "AB", userId: "CD", serverURL: "https://b.example.invalid")
+        let sessionMixed = makeSession(serverId: "Ab", userId: "Cd", serverURL: "https://c.example.invalid")
+
+        let legacyLower = cacheRoot.appendingPathComponent("home_ab_cd.json", isDirectory: false)
+        try Data("[]".utf8).write(to: legacyLower)
+
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "lower-item")])], session: sessionLower)
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "upper-item")])], session: sessionUpper)
+
+        // Under simulated case-insensitive lookup, clearing AB/CD or Ab/Cd must NOT delete home_ab_cd.json.
+        cache.clear(session: sessionUpper)
+        XCTAssertNil(cache.loadHome(session: sessionUpper))
+        XCTAssertTrue(fm.fileExists(atPath: legacyLower.path), "Simulated case-insensitive clear(AB/CD) must not delete home_ab_cd.json")
+        XCTAssertEqual(cache.loadHome(session: sessionLower)?.flatMap { $0.items.map(\.id) }, ["lower-item"])
+        XCTAssertEqual(recorder.snapshot(), [])
+
+        cache.clear(session: sessionMixed)
+        XCTAssertTrue(fm.fileExists(atPath: legacyLower.path), "Simulated case-insensitive clear(Ab/Cd) must not delete home_ab_cd.json")
+        XCTAssertEqual(recorder.snapshot(), [])
+
+        // Exact-case clear(ab/cd) deletes home_ab_cd.json through the same path.
+        cache.clear(session: sessionLower)
+        XCTAssertFalse(fm.fileExists(atPath: legacyLower.path), "Exact clear(ab/cd) must remove home_ab_cd.json")
+        XCTAssertEqual(recorder.snapshot(), ["home_ab_cd.json"])
+
+        // Mixed-case file on disk: only exact Ab/Cd deletes it.
+        let legacyMixed = cacheRoot.appendingPathComponent("home_Ab_Cd.json", isDirectory: false)
+        try Data("[]".utf8).write(to: legacyMixed)
+
+        cache.clear(session: sessionLower)
+        cache.clear(session: sessionUpper)
+        XCTAssertTrue(fm.fileExists(atPath: legacyMixed.path), "Case-variant clears must not delete home_Ab_Cd.json")
+        XCTAssertEqual(recorder.snapshot(), ["home_ab_cd.json"])
+
+        cache.clear(session: sessionMixed)
+        XCTAssertFalse(fm.fileExists(atPath: legacyMixed.path), "Exact clear(Ab/Cd) must remove home_Ab_Cd.json")
+        XCTAssertEqual(recorder.snapshot(), ["home_ab_cd.json", "home_Ab_Cd.json"])
+    }
+
     // MARK: - F2: Separate ownership of home errors and unrelated errors
 
     func testF2_UnrelatedErrorSurvivesInFlightSnapshotsAndRefreshFinish() async throws {

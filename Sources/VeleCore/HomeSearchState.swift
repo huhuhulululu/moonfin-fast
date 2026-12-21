@@ -1,12 +1,106 @@
 import Foundation
 
+public struct HomeSearchSessionKey: Hashable, Sendable {
+    private let origin: String
+    private let serverId: String
+    private let userId: String
+
+    public init(origin: String, serverId: String, userId: String) {
+        self.origin = Self.normalizeOrigin(origin)
+        self.serverId = serverId
+        self.userId = userId
+    }
+
+    public init(session: VeleSession) {
+        self.init(
+            origin: session.serverURL,
+            serverId: session.serverId,
+            userId: session.userId
+        )
+    }
+
+    public init?(session: VeleSession?) {
+        guard let session else { return nil }
+        self.init(session: session)
+    }
+
+    public static func normalizeOrigin(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if let components = URLComponents(string: trimmed),
+           let scheme = components.scheme?.lowercased(), !scheme.isEmpty,
+           let host = components.host?.lowercased(), !host.isEmpty {
+            let formattedHost: String
+            if host.contains(":"), !host.hasPrefix("[") {
+                formattedHost = "[\(host)]"
+            } else {
+                formattedHost = host
+            }
+
+            let portSuffix: String
+            if let port = components.port {
+                let isDefaultPort = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+                portSuffix = isDefaultPort ? "" : ":\(port)"
+            } else {
+                portSuffix = ""
+            }
+
+            var path = components.percentEncodedPath
+            while path.hasSuffix("/") {
+                path.removeLast()
+            }
+
+            return "\(scheme)://\(formattedHost)\(portSuffix)\(path)"
+        }
+
+        // Fallback for non-standard URL strings: strip query, fragment, and userinfo.
+        var stripped = trimmed
+        if let fragmentIndex = stripped.firstIndex(of: "#") {
+            stripped = String(stripped[..<fragmentIndex])
+        }
+        if let queryIndex = stripped.firstIndex(of: "?") {
+            stripped = String(stripped[..<queryIndex])
+        }
+        if let schemeRange = stripped.range(of: "://") {
+            let afterScheme = stripped[schemeRange.upperBound...]
+            let authorityEnd = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
+            let authority = afterScheme[..<authorityEnd]
+            if let atIndex = authority.lastIndex(of: "@") {
+                let hostPart = afterScheme[afterScheme.index(after: atIndex)...]
+                stripped = String(stripped[..<schemeRange.upperBound]) + String(hostPart)
+            }
+        }
+        while stripped.hasSuffix("/") {
+            stripped.removeLast()
+        }
+        return stripped.lowercased()
+    }
+}
+
+extension HomeSearchSessionKey: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "HomeSearchSessionKey(<redacted>)"
+    }
+
+    public var debugDescription: String {
+        "HomeSearchSessionKey(<redacted>)"
+    }
+}
+
 public struct HomeSearchToken: Hashable, Sendable {
     public let generation: UInt64
     public let query: String
+    public let session: HomeSearchSessionKey?
 
-    public init(generation: UInt64, query: String) {
+    public init(
+        generation: UInt64,
+        query: String,
+        session: HomeSearchSessionKey? = nil
+    ) {
         self.generation = generation
         self.query = query
+        self.session = session
     }
 }
 
@@ -81,14 +175,14 @@ public struct HomeSearchState: Equatable, Sendable {
     }
 
     @discardableResult
-    public mutating func submitSearch() -> HomeSearchToken? {
+    public mutating func submitSearch(session: HomeSearchSessionKey? = nil) -> HomeSearchToken? {
         let trimmed = trimmedQuery
         if trimmed.isEmpty {
             _ = clear(keepFocus: false)
             return nil
         }
         generation &+= 1
-        let token = HomeSearchToken(generation: generation, query: trimmed)
+        let token = HomeSearchToken(generation: generation, query: trimmed, session: session)
         activeQuery = trimmed
         activeToken = token
         searchError = nil
@@ -116,8 +210,11 @@ public struct HomeSearchState: Equatable, Sendable {
     }
 
     @discardableResult
-    public mutating func completeSearch(token: HomeSearchToken) -> Bool {
-        guard activeToken == token else { return false }
+    public mutating func completeSearch(
+        token: HomeSearchToken,
+        currentSession: HomeSearchSessionKey?
+    ) -> Bool {
+        guard token.session == currentSession, activeToken == token else { return false }
         activeToken = nil
         searchError = nil
         hasCompletedSearch = true
@@ -125,12 +222,26 @@ public struct HomeSearchState: Equatable, Sendable {
     }
 
     @discardableResult
-    public mutating func failSearch(token: HomeSearchToken, message: String) -> Bool {
-        guard activeToken == token else { return false }
+    public mutating func completeSearch(token: HomeSearchToken) -> Bool {
+        completeSearch(token: token, currentSession: token.session)
+    }
+
+    @discardableResult
+    public mutating func failSearch(
+        token: HomeSearchToken,
+        message: String,
+        currentSession: HomeSearchSessionKey?
+    ) -> Bool {
+        guard token.session == currentSession, activeToken == token else { return false }
         activeToken = nil
         searchError = message
         hasCompletedSearch = false
         return true
+    }
+
+    @discardableResult
+    public mutating func failSearch(token: HomeSearchToken, message: String) -> Bool {
+        failSearch(token: token, message: message, currentSession: token.session)
     }
 
     @discardableResult
@@ -139,10 +250,13 @@ public struct HomeSearchState: Equatable, Sendable {
         return refreshRevision
     }
 
-    public mutating func retry(hasHomeError: Bool) -> HomeRetryAction {
+    public mutating func retry(
+        hasHomeError: Bool,
+        session: HomeSearchSessionKey? = nil
+    ) -> HomeRetryAction {
         if searchError != nil && !activeQuery.isEmpty {
             query = activeQuery
-            if let token = submitSearch() {
+            if let token = submitSearch(session: session) {
                 return .retrySearch(token)
             }
         }
@@ -157,6 +271,8 @@ public struct HomeSearchState: Equatable, Sendable {
 @MainActor
 public final class HomeSearchFlow<Item: Sendable> {
     public private(set) var state: HomeSearchState
+    public private(set) var activeSession: HomeSearchSessionKey?
+    private let currentSessionProvider: (() -> HomeSearchSessionKey?)?
     private let onStateChange: (HomeSearchState) -> Void
     private let onResultsChange: ([Item]) -> Void
     private let onLoadingChange: (Bool) -> Void
@@ -168,6 +284,7 @@ public final class HomeSearchFlow<Item: Sendable> {
 
     public init(
         initialState: HomeSearchState = HomeSearchState(),
+        currentSession: (() -> HomeSearchSessionKey?)? = nil,
         onStateChange: @escaping (HomeSearchState) -> Void,
         onResultsChange: @escaping ([Item]) -> Void,
         onLoadingChange: @escaping (Bool) -> Void,
@@ -175,11 +292,34 @@ public final class HomeSearchFlow<Item: Sendable> {
         performRefresh: @escaping () async -> Void
     ) {
         self.state = initialState
+        self.currentSessionProvider = currentSession
+        self.activeSession = currentSession?()
         self.onStateChange = onStateChange
         self.onResultsChange = onResultsChange
         self.onLoadingChange = onLoadingChange
         self.performSearch = performSearch
         self.performRefresh = performRefresh
+    }
+
+    private var liveSession: HomeSearchSessionKey? {
+        if let currentSessionProvider {
+            return currentSessionProvider()
+        }
+        return activeSession
+    }
+
+    @discardableResult
+    public func syncSession(_ newSession: HomeSearchSessionKey?) -> Bool {
+        guard activeSession != newSession else { return false }
+        activeSession = newSession
+        resetForSessionChange()
+        return true
+    }
+
+    @discardableResult
+    public func syncSession() -> Bool {
+        guard let currentSessionProvider else { return false }
+        return syncSession(currentSessionProvider())
     }
 
     public func focusSearch() {
@@ -194,7 +334,26 @@ public final class HomeSearchFlow<Item: Sendable> {
     }
 
     public func updateQuery(_ newQuery: String) {
-        guard state.query != newQuery else { return }
+        var sessionChanged = false
+        if let currentSessionProvider {
+            let resolved = currentSessionProvider()
+            if activeSession != resolved {
+                activeSession = resolved
+                sessionChanged = true
+                cancelAllSearchTasks()
+                refreshTask?.cancel()
+                refreshTask = nil
+                _ = state.clear(keepFocus: state.isSearchFocused)
+                onResultsChange([])
+                onLoadingChange(false)
+            }
+        }
+        guard state.query != newQuery else {
+            if sessionChanged {
+                onStateChange(state)
+            }
+            return
+        }
         let cleared = state.updateQuery(newQuery)
         if cleared {
             cancelAllSearchTasks()
@@ -206,8 +365,22 @@ public final class HomeSearchFlow<Item: Sendable> {
 
     @discardableResult
     public func submitSearch() -> HomeSearchToken? {
+        if syncSession() {
+            return nil
+        }
+        let resolvedSession: HomeSearchSessionKey?
+        if let currentSessionProvider {
+            guard let current = currentSessionProvider() else {
+                resetForSessionChange()
+                return nil
+            }
+            resolvedSession = current
+        } else {
+            resolvedSession = activeSession
+        }
+
         cancelAllSearchTasks()
-        guard let token = state.submitSearch() else {
+        guard let token = state.submitSearch(session: resolvedSession) else {
             onResultsChange([])
             onLoadingChange(false)
             onStateChange(state)
@@ -237,6 +410,7 @@ public final class HomeSearchFlow<Item: Sendable> {
 
     @discardableResult
     public func refresh() -> UInt64 {
+        _ = syncSession()
         let revision = state.requestRefresh()
         onStateChange(state)
         refreshTask?.cancel()
@@ -249,7 +423,13 @@ public final class HomeSearchFlow<Item: Sendable> {
 
     @discardableResult
     public func retry(hasHomeError: Bool) -> HomeRetryAction {
-        let action = state.retry(hasHomeError: hasHomeError)
+        if syncSession() {
+            return .none
+        }
+        if currentSessionProvider != nil, activeSession == nil {
+            return .none
+        }
+        let action = state.retry(hasHomeError: hasHomeError, session: activeSession)
         switch action {
         case .none:
             return .none
@@ -271,13 +451,10 @@ public final class HomeSearchFlow<Item: Sendable> {
     }
 
     public func cancelAll() {
-        cancelAllSearchTasks()
-        refreshTask?.cancel()
-        refreshTask = nil
-        _ = state.clear(keepFocus: false)
-        onResultsChange([])
-        onLoadingChange(false)
-        onStateChange(state)
+        if let currentSessionProvider {
+            activeSession = currentSessionProvider()
+        }
+        resetForSessionChange()
     }
 
     public func waitForCompletion(of token: HomeSearchToken) async {
@@ -286,6 +463,16 @@ public final class HomeSearchFlow<Item: Sendable> {
 
     public func waitForRefresh() async {
         await refreshTask?.value
+    }
+
+    private func resetForSessionChange() {
+        cancelAllSearchTasks()
+        refreshTask?.cancel()
+        refreshTask = nil
+        _ = state.clear(keepFocus: false)
+        onResultsChange([])
+        onLoadingChange(false)
+        onStateChange(state)
     }
 
     private func cancelAllSearchTasks() {
@@ -308,13 +495,21 @@ public final class HomeSearchFlow<Item: Sendable> {
         }
         do {
             let items = try await performSearch(token.query)
-            guard state.completeSearch(token: token) else { return }
+            let current = liveSession
+            guard current == token.session,
+                  state.completeSearch(token: token, currentSession: current) else {
+                return
+            }
             onResultsChange(items)
             onLoadingChange(state.isSearching)
             onStateChange(state)
         } catch {
+            let current = liveSession
             let message = error.localizedDescription.isEmpty ? "搜索失败" : error.localizedDescription
-            guard state.failSearch(token: token, message: message) else { return }
+            guard current == token.session,
+                  state.failSearch(token: token, message: message, currentSession: current) else {
+                return
+            }
             onResultsChange([])
             onLoadingChange(state.isSearching)
             onStateChange(state)

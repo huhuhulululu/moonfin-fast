@@ -25,12 +25,48 @@ package final class InFlightDownloads<Output> {
 }
 
 public final class VeleCache: @unchecked Sendable {
+    internal struct LegacyFileOps: Sendable {
+        let isRegularFile: @Sendable (URL) -> Bool
+        let onDiskName: @Sendable (URL) -> String?
+        let removeItem: @Sendable (URL) -> Void
+
+        static let live = LegacyFileOps(
+            isRegularFile: { url in
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                      (attrs[.type] as? FileAttributeType) == .typeRegular else {
+                    return false
+                }
+                return true
+            },
+            onDiskName: { url in
+                guard let name = try? url.resourceValues(forKeys: [.nameKey]).name else {
+                    return nil
+                }
+                let parentPath = url.deletingLastPathComponent().path
+                guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parentPath),
+                      entries.contains(where: { $0.utf8.elementsEqual(name.utf8) }) else {
+                    return nil
+                }
+                return name
+            },
+            removeItem: { url in
+                try? FileManager.default.removeItem(at: url)
+            }
+        )
+    }
+
     public static let shared = VeleCache()
     private let fm = FileManager.default
     private let lock = NSLock()
     public let root: URL
+    private let legacyFileOps: LegacyFileOps
 
-    public init(root: URL? = nil) {
+    public convenience init(root: URL? = nil) {
+        self.init(root: root, legacyFileOps: .live)
+    }
+
+    internal init(root: URL? = nil, legacyFileOps: LegacyFileOps) {
+        self.legacyFileOps = legacyFileOps
         if let root {
             self.root = root
         } else {
@@ -72,7 +108,7 @@ public final class VeleCache: @unchecked Sendable {
         return true
     }
 
-    internal func legacyHomeFile(_ session: VeleSession) -> URL? {
+    private func legacyHomeTarget(_ session: VeleSession) -> (url: URL, filename: String)? {
         guard isValidLegacyKeyComponent(session.serverId),
               isValidLegacyKeyComponent(session.userId) else {
             return nil
@@ -81,7 +117,7 @@ public final class VeleCache: @unchecked Sendable {
         let candidate = root.appendingPathComponent(filename, isDirectory: false)
         let standardizedRootPath = root.standardizedFileURL.path
         let standardizedCandidate = candidate.standardizedFileURL
-        guard standardizedCandidate.lastPathComponent == filename,
+        guard standardizedCandidate.lastPathComponent.utf8.elementsEqual(filename.utf8),
               standardizedCandidate.deletingLastPathComponent().path == standardizedRootPath else {
             return nil
         }
@@ -94,15 +130,20 @@ public final class VeleCache: @unchecked Sendable {
         guard resolvedParentPath == resolvedRootPath else {
             return nil
         }
-        return standardizedCandidate
+        return (standardizedCandidate, filename)
     }
 
-    private func removeRegularFileIfPresent(at url: URL) {
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              (attrs[.type] as? FileAttributeType) == .typeRegular else {
+    internal func legacyHomeFile(_ session: VeleSession) -> URL? {
+        legacyHomeTarget(session)?.url
+    }
+
+    private func removeRegularFileIfPresent(at url: URL, expectedFilename: String) {
+        guard legacyFileOps.isRegularFile(url),
+              let onDiskName = legacyFileOps.onDiskName(url),
+              onDiskName.utf8.elementsEqual(expectedFilename.utf8) else {
             return
         }
-        try? fm.removeItem(at: url)
+        legacyFileOps.removeItem(url)
     }
 
     public func loadHome(session: VeleSession) -> [VeleHomeRow]? {
@@ -137,8 +178,8 @@ public final class VeleCache: @unchecked Sendable {
         lock.withLock {
             try? fm.removeItem(at: homeFile(session))
             try? fm.removeItem(at: librariesFile(session))
-            if let legacy = legacyHomeFile(session) {
-                removeRegularFileIfPresent(at: legacy)
+            if let legacy = legacyHomeTarget(session) {
+                removeRegularFileIfPresent(at: legacy.url, expectedFilename: legacy.filename)
             }
         }
     }

@@ -27,13 +27,79 @@ final class ImageURLsTests: XCTestCase {
             .value
     }
 
-    private func assertHasTag(_ url: URL?, context: String, file: StaticString = #filePath, line: UInt = #line) {
+    private func hasTagParameter(in url: URL) -> Bool {
+        guard let tag = tagQueryValue(from: url), !tag.isEmpty else {
+            return false
+        }
+        return url.absoluteString.contains("tag=")
+    }
+
+    private func formatFailureMessage(
+        reason: String,
+        itemId: String,
+        branch: String,
+        tagPresent: Bool
+    ) -> String {
+        "\(reason) (item=\(itemId), branch=\(branch), tagPresent=\(tagPresent))"
+    }
+
+    private func urlTagFailure(for url: URL, itemId: String, branch: String) -> String? {
+        let tagPresent = hasTagParameter(in: url)
+        if !tagPresent {
+            return formatFailureMessage(
+                reason: "Produced URL lacks tag parameter",
+                itemId: itemId,
+                branch: branch,
+                tagPresent: false
+            )
+        }
+        if url.path.contains("/Items//Images/") {
+            return formatFailureMessage(
+                reason: "Produced URL has empty itemId",
+                itemId: itemId,
+                branch: branch,
+                tagPresent: true
+            )
+        }
+        return nil
+    }
+
+    private func unexpectedURLFailure(for url: URL, itemId: String, branch: String) -> String {
+        formatFailureMessage(
+            reason: "Expected nil URL",
+            itemId: itemId,
+            branch: branch,
+            tagPresent: hasTagParameter(in: url)
+        )
+    }
+
+    private func propertyFailureMessage(violations: [String]) -> String {
+        "Found \(violations.count) untagged/invalid URLs; first: \(violations.first ?? "none")"
+    }
+
+    private func assertHasTag(
+        _ url: URL?,
+        itemId: String,
+        branch: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
         guard let url else { return }
-        let tag = tagQueryValue(from: url)
-        XCTAssertNotNil(tag, "Produced URL lacks tag parameter (\(context)): \(url.absoluteString)", file: file, line: line)
-        XCTAssertFalse(tag?.isEmpty ?? true, "Produced URL has empty tag parameter (\(context)): \(url.absoluteString)", file: file, line: line)
-        XCTAssertTrue(url.absoluteString.contains("tag="), "Produced URL lacks tag= (\(context)): \(url.absoluteString)", file: file, line: line)
-        XCTAssertFalse(url.path.contains("/Items//Images/"), "Produced URL has empty itemId (\(context)): \(url.absoluteString)", file: file, line: line)
+        if let failure = urlTagFailure(for: url, itemId: itemId, branch: branch) {
+            XCTFail(failure, file: file, line: line)
+        }
+    }
+
+    private func assertNilURL(
+        _ url: URL?,
+        itemId: String,
+        branch: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        if let url {
+            XCTFail(unexpectedURLFailure(for: url, itemId: itemId, branch: branch), file: file, line: line)
+        }
     }
 
     // MARK: - Card URL fallback branches
@@ -56,7 +122,7 @@ final class ImageURLsTests: XCTestCase {
         let url = try XCTUnwrap(VeleImageURLs.cardURL(for: item, client: client))
         XCTAssertTrue(url.path.hasSuffix("/Items/item-own/Images/Primary"))
         XCTAssertEqual(tagQueryValue(from: url), "ownP1")
-        assertHasTag(url, context: "own primary")
+        assertHasTag(url, itemId: item.id, branch: "cardURL/own-primary")
     }
 
     func testCardURLFallsBackToSeriesPrimaryImageTag() throws {
@@ -73,7 +139,7 @@ final class ImageURLsTests: XCTestCase {
         let url = try XCTUnwrap(VeleImageURLs.cardURL(for: onlySeries, client: client))
         XCTAssertTrue(url.path.hasSuffix("/Items/series-1/Images/Primary"))
         XCTAssertEqual(tagQueryValue(from: url), "seriesP1")
-        assertHasTag(url, context: "series primary only")
+        assertHasTag(url, itemId: onlySeries.id, branch: "cardURL/series-primary")
 
         // SeriesPrimaryImageTag takes precedence over ParentThumb and ParentBackdrop
         let withParents = try makeItem([
@@ -91,7 +157,7 @@ final class ImageURLsTests: XCTestCase {
         let priorityURL = try XCTUnwrap(VeleImageURLs.cardURL(for: withParents, client: client))
         XCTAssertTrue(priorityURL.path.hasSuffix("/Items/series-2/Images/Primary"))
         XCTAssertEqual(tagQueryValue(from: priorityURL), "seriesP2")
-        assertHasTag(priorityURL, context: "series primary priority")
+        assertHasTag(priorityURL, itemId: withParents.id, branch: "cardURL/series-primary-priority")
     }
 
     func testCardURLFallsBackToParentThumb() throws {
@@ -108,7 +174,7 @@ final class ImageURLsTests: XCTestCase {
         let url = try XCTUnwrap(VeleImageURLs.cardURL(for: onlyParentThumb, client: client))
         XCTAssertTrue(url.path.hasSuffix("/Items/series-1/Images/Thumb"))
         XCTAssertEqual(tagQueryValue(from: url), "parentT1")
-        assertHasTag(url, context: "parent thumb only")
+        assertHasTag(url, itemId: onlyParentThumb.id, branch: "cardURL/parent-thumb")
 
         // ParentThumb takes precedence over ParentBackdrop
         let withParentBackdrop = try makeItem([
@@ -124,7 +190,7 @@ final class ImageURLsTests: XCTestCase {
         let priorityURL = try XCTUnwrap(VeleImageURLs.cardURL(for: withParentBackdrop, client: client))
         XCTAssertTrue(priorityURL.path.hasSuffix("/Items/series-1/Images/Thumb"))
         XCTAssertEqual(tagQueryValue(from: priorityURL), "parentT1")
-        assertHasTag(priorityURL, context: "parent thumb priority")
+        assertHasTag(priorityURL, itemId: withParentBackdrop.id, branch: "cardURL/parent-thumb-priority")
     }
 
     func testCardURLFallsBackToParentBackdropFirstTag() throws {
@@ -141,7 +207,7 @@ final class ImageURLsTests: XCTestCase {
         let url = try XCTUnwrap(VeleImageURLs.cardURL(for: onlyParentBackdrop, client: client))
         XCTAssertTrue(url.path.hasSuffix("/Items/series-1/Images/Backdrop"))
         XCTAssertEqual(tagQueryValue(from: url), "parentB1")
-        assertHasTag(url, context: "parent backdrop only")
+        assertHasTag(url, itemId: onlyParentBackdrop.id, branch: "cardURL/parent-backdrop")
     }
 
     func testCardURLAndBackdropURLReturnNilWhenNoTagExists() throws {
@@ -152,12 +218,12 @@ final class ImageURLsTests: XCTestCase {
             "Type": "Movie"
         ])
 
-        XCTAssertNil(VeleImageURLs.cardURL(for: bare, client: client))
-        XCTAssertNil(VeleImageURLs.backdropURL(for: bare, client: client))
-        XCTAssertNil(VeleImageURLs.thumbURL(for: bare, client: client))
-        XCTAssertNil(VeleImageURLs.imageURL(for: bare, type: "Primary", client: client))
-        XCTAssertNil(VeleImageURLs.imageURL(for: bare, type: "Backdrop", client: client))
-        XCTAssertNil(VeleImageURLs.imageURL(for: bare, type: "Thumb", client: client))
+        assertNilURL(VeleImageURLs.cardURL(for: bare, client: client), itemId: bare.id, branch: "cardURL/none")
+        assertNilURL(VeleImageURLs.backdropURL(for: bare, client: client), itemId: bare.id, branch: "backdropURL/none")
+        assertNilURL(VeleImageURLs.thumbURL(for: bare, client: client), itemId: bare.id, branch: "thumbURL/none")
+        assertNilURL(VeleImageURLs.imageURL(for: bare, type: "Primary", client: client), itemId: bare.id, branch: "imageURL(Primary)/none")
+        assertNilURL(VeleImageURLs.imageURL(for: bare, type: "Backdrop", client: client), itemId: bare.id, branch: "imageURL(Backdrop)/none")
+        assertNilURL(VeleImageURLs.imageURL(for: bare, type: "Thumb", client: client), itemId: bare.id, branch: "imageURL(Thumb)/none")
     }
 
     // MARK: - Backdrop URL fallback order
@@ -215,7 +281,7 @@ final class ImageURLsTests: XCTestCase {
             "ImageTags": ["Primary": "ownP1"],
             "SeriesPrimaryImageTag": "seriesP1"
         ])
-        XCTAssertNil(VeleImageURLs.backdropURL(for: primaryOnly, client: client))
+        assertNilURL(VeleImageURLs.backdropURL(for: primaryOnly, client: client), itemId: primaryOnly.id, branch: "backdropURL/none")
     }
 
     // MARK: - Property-style check: no produced URL lacks tag=
@@ -273,20 +339,80 @@ final class ImageURLsTests: XCTestCase {
         ]
 
         for item in items {
-            for (label, produce) in checks {
+            for (branch, produce) in checks {
                 guard let url = produce(item) else { continue }
-                let tag = tagQueryValue(from: url)
-                let hasValidTag = (tag.map { !$0.isEmpty } ?? false) && url.absoluteString.contains("tag=")
-                let hasValidPath = !url.path.contains("/Items//Images/")
-                if !hasValidTag || !hasValidPath {
-                    violations.append("\(label) \(item.id): \(url.path)?\(url.query ?? "")")
+                if let failure = urlTagFailure(for: url, itemId: item.id, branch: branch) {
+                    violations.append(failure)
                 }
             }
         }
         XCTAssertTrue(
             violations.isEmpty,
-            "Found \(violations.count) untagged/invalid URLs; first: \(violations.first ?? "")"
+            propertyFailureMessage(violations: violations)
         )
+    }
+
+    func testFailureMessagesOmitServerURLAndToken() throws {
+        let client = makeClient()
+        let baseURLString = MockServer.baseURL.absoluteString
+        let token = sampleSession.token
+
+        let untaggedURL = try XCTUnwrap(
+            client.imageURL(itemId: "ep-untagged", type: "Primary", tag: nil, maxWidth: 320)
+        )
+        XCTAssertTrue(untaggedURL.absoluteString.contains(baseURLString), "Fixture URL should include mock base URL")
+        XCTAssertTrue(untaggedURL.absoluteString.contains(token), "Fixture URL should include session token")
+
+        var emptyTagComponents = try XCTUnwrap(URLComponents(url: untaggedURL, resolvingAgainstBaseURL: false))
+        emptyTagComponents.queryItems = (emptyTagComponents.queryItems ?? []) + [URLQueryItem(name: "tag", value: "")]
+        let emptyTagURL = try XCTUnwrap(emptyTagComponents.url)
+
+        let emptyIdURL = try XCTUnwrap(
+            client.imageURL(itemId: "", type: "Primary", tag: "tag-1", maxWidth: 320)
+        )
+
+        let untaggedMsg = try XCTUnwrap(
+            urlTagFailure(for: untaggedURL, itemId: "ep-untagged", branch: "cardURL/series-primary")
+        )
+        let emptyTagMsg = try XCTUnwrap(
+            urlTagFailure(for: emptyTagURL, itemId: "ep-empty-tag", branch: "cardURL/own-primary")
+        )
+        let emptyIdMsg = try XCTUnwrap(
+            urlTagFailure(for: emptyIdURL, itemId: "ep-empty-id", branch: "cardURL/parent-thumb")
+        )
+        let unexpectedNilMsg = unexpectedURLFailure(
+            for: untaggedURL,
+            itemId: "movie-none",
+            branch: "cardURL/none"
+        )
+        let propertyMsg = propertyFailureMessage(violations: [untaggedMsg, emptyTagMsg])
+
+        let cases: [(message: String, sourceURL: URL, itemId: String, branch: String, tagPresent: Bool)] = [
+            (untaggedMsg, untaggedURL, "ep-untagged", "cardURL/series-primary", false),
+            (emptyTagMsg, emptyTagURL, "ep-empty-tag", "cardURL/own-primary", false),
+            (emptyIdMsg, emptyIdURL, "ep-empty-id", "cardURL/parent-thumb", true),
+            (unexpectedNilMsg, untaggedURL, "movie-none", "cardURL/none", false),
+            (propertyMsg, untaggedURL, "ep-untagged", "cardURL/series-primary", false)
+        ]
+
+        for entry in cases {
+            XCTAssertTrue(entry.message.contains("item=\(entry.itemId)"), "Failure message should include item id")
+            XCTAssertTrue(entry.message.contains("branch=\(entry.branch)"), "Failure message should include branch")
+            XCTAssertTrue(
+                entry.message.contains("tagPresent=\(entry.tagPresent)"),
+                "Failure message should report whether tag parameter was present"
+            )
+            XCTAssertFalse(entry.message.contains(baseURLString), "Failure message must not contain mock base URL")
+            if let host = MockServer.baseURL.host, !host.isEmpty {
+                XCTAssertFalse(entry.message.contains(host), "Failure message must not contain mock server host")
+            }
+            XCTAssertFalse(entry.message.contains(token), "Failure message must not contain session token")
+            XCTAssertFalse(entry.message.contains("api_key"), "Failure message must not contain api_key")
+            XCTAssertFalse(entry.message.contains(entry.sourceURL.absoluteString), "Failure message must not contain raw URL")
+            if let query = entry.sourceURL.query, !query.isEmpty {
+                XCTAssertFalse(entry.message.contains(query), "Failure message must not contain URL query")
+            }
+        }
     }
 
     // MARK: - Backward-compatible decoding & cache roundtrip (A3)
@@ -399,14 +525,14 @@ final class ImageURLsTests: XCTestCase {
         XCTAssertEqual(tagQueryValue(from: pBackdropHero), "pb1")
 
         let noTags = try XCTUnwrap(byId["m-notags"])
-        XCTAssertNil(VeleImageURLs.cardURL(for: noTags, client: client))
-        XCTAssertNil(VeleImageURLs.backdropURL(for: noTags, client: client))
+        assertNilURL(VeleImageURLs.cardURL(for: noTags, client: client), itemId: noTags.id, branch: "mock/cardURL/none")
+        assertNilURL(VeleImageURLs.backdropURL(for: noTags, client: client), itemId: noTags.id, branch: "mock/backdropURL/none")
 
         // Verify no item returned by mock server ever produces an untagged URL
         for item in latest {
-            assertHasTag(VeleImageURLs.cardURL(for: item, client: client), context: "mock card \(item.id)")
-            assertHasTag(VeleImageURLs.backdropURL(for: item, client: client), context: "mock backdrop \(item.id)")
-            assertHasTag(VeleImageURLs.thumbURL(for: item, client: client), context: "mock thumb \(item.id)")
+            assertHasTag(VeleImageURLs.cardURL(for: item, client: client), itemId: item.id, branch: "mock/cardURL")
+            assertHasTag(VeleImageURLs.backdropURL(for: item, client: client), itemId: item.id, branch: "mock/backdropURL")
+            assertHasTag(VeleImageURLs.thumbURL(for: item, client: client), itemId: item.id, branch: "mock/thumbURL")
         }
     }
 }

@@ -61,6 +61,57 @@ public struct VeleHomeSnapshot: Sendable {
     }
 }
 
+public struct VeleHomeState: Sendable {
+    public private(set) var rows: [VeleHomeRow] = []
+    public private(set) var libraries: [VeleItem] = []
+    public private(set) var isLoading: Bool = false
+    public private(set) var homeError: String?
+    public private(set) var otherError: String?
+
+    public var errorText: String? {
+        otherError ?? homeError
+    }
+
+    public init(
+        rows: [VeleHomeRow] = [],
+        libraries: [VeleItem] = [],
+        isLoading: Bool = false,
+        homeError: String? = nil,
+        otherError: String? = nil
+    ) {
+        self.rows = rows
+        self.libraries = libraries
+        self.isLoading = isLoading
+        self.homeError = homeError
+        self.otherError = otherError
+    }
+
+    @discardableResult
+    public mutating func applySnapshot(
+        _ snapshot: VeleHomeSnapshot,
+        isCurrentGeneration: Bool = true
+    ) -> Bool {
+        guard isCurrentGeneration else { return false }
+        rows = snapshot.rows
+        libraries = snapshot.libraries
+        isLoading = snapshot.isLoading
+        homeError = snapshot.errorMessage
+        return true
+    }
+
+    public mutating func setOtherError(_ message: String?) {
+        otherError = message
+    }
+
+    public mutating func resetForSessionChange() {
+        rows = []
+        libraries = []
+        isLoading = false
+        homeError = nil
+        otherError = nil
+    }
+}
+
 public enum VeleHomeLoader {
     public static let resumeRowId = "resume"
     public static let nextUpRowId = "nextup"

@@ -561,6 +561,621 @@ final class HomeLoaderTests: XCTestCase {
             ["resume", "nextup", "latest-lib-c", "latest-lib-a", "latest-lib-d"]
         )
     }
+
+    // MARK: - Default maxConcurrency (6): 9-library server order and slow Resume nonblocking
+
+    func testDefaultConcurrency6_NineLibrariesServerOrderAndSlowResumeDoesNotBlockOtherRows() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let eligibleLibs: [VeleItem] = (1...9).map { idx in
+            makeLibrary(
+                id: "lib-\(idx)",
+                name: "Library \(idx)",
+                collectionType: idx % 2 == 1 ? "movies" : "tvshows"
+            )
+        }
+        let musicLib = makeLibrary(id: "lib-music", name: "Audio", collectionType: "music")
+        let allViews = Array(eligibleLibs.prefix(3)) + [musicLib] + Array(eligibleLibs.dropFirst(3))
+
+        let resumeGate = AsyncGate<[VeleItem]>()
+        let nextUpGate = AsyncGate<[VeleItem]>()
+        var latestGates: [String: AsyncGate<[VeleItem]>] = [:]
+        for lib in eligibleLibs {
+            latestGates[lib.id] = AsyncGate<[VeleItem]>()
+        }
+        let capturedLatestGates = latestGates
+        defer {
+            Task {
+                await resumeGate.releaseIfNeeded(.success([]))
+                await nextUpGate.releaseIfNeeded(.success([]))
+                for gate in capturedLatestGates.values {
+                    await gate.releaseIfNeeded(.success([]))
+                }
+            }
+        }
+
+        let concurrency = ConcurrencyTracker()
+        let stub = StubHomeDataSource(
+            views: { allViews },
+            resume: { _ in
+                await concurrency.enter()
+                do {
+                    let items = try await resumeGate.wait()
+                    await concurrency.leave()
+                    return items
+                } catch {
+                    await concurrency.leave()
+                    throw error
+                }
+            },
+            nextUp: { _ in
+                await concurrency.enter()
+                do {
+                    let items = try await nextUpGate.wait()
+                    await concurrency.leave()
+                    return items
+                } catch {
+                    await concurrency.leave()
+                    throw error
+                }
+            },
+            latest: { parentId, _ in
+                await concurrency.enter()
+                do {
+                    let items: [VeleItem]
+                    if let gate = capturedLatestGates[parentId] {
+                        items = try await gate.wait()
+                    } else {
+                        items = []
+                    }
+                    await concurrency.leave()
+                    return items
+                } catch {
+                    await concurrency.leave()
+                    throw error
+                }
+            }
+        )
+
+        // Production default maxConcurrency = 6 (do not pass 12).
+        let controller = VeleHomeController(cache: cache)
+        let collector = SnapshotCollector(stream: controller.snapshots())
+        defer { collector.stop() }
+
+        controller.activate(session: session, source: stub)
+
+        // Initial 6 slots are occupied by resume, nextup, and lib-1..lib-4.
+        try await resumeGate.waitUntilWaiting()
+        try await nextUpGate.waitUntilWaiting()
+        for idx in 1...4 {
+            try await capturedLatestGates["lib-\(idx)"]!.waitUntilWaiting()
+        }
+
+        // Keep Resume stalled while releasing libraries out of order so slots 2..6
+        // drain lib-1..lib-9 and nextup under concurrency 6.
+        let wave1Pairs: [(release: Int, starts: Int)] = [
+            (4, 5),
+            (2, 6),
+            (5, 7),
+            (1, 8),
+            (6, 9),
+        ]
+        for pair in wave1Pairs {
+            let releaseId = "lib-\(pair.release)"
+            let startId = "lib-\(pair.starts)"
+            await capturedLatestGates[releaseId]!.release(.success([makeItem(id: "item-\(releaseId)")]))
+            _ = try await collector.waitForFirst { snap in
+                snap.rows.contains(where: { $0.id == "latest-\(releaseId)" })
+            }
+            try await capturedLatestGates[startId]!.waitUntilWaiting()
+        }
+
+        // Release the remaining 5 active non-Resume rows in scrambled order while Resume stays stalled.
+        for idx in [9, 3, 8] {
+            let libId = "lib-\(idx)"
+            await capturedLatestGates[libId]!.release(.success([makeItem(id: "item-\(libId)")]))
+            _ = try await collector.waitForFirst { snap in
+                snap.rows.contains(where: { $0.id == "latest-\(libId)" })
+            }
+        }
+        await nextUpGate.release(.success([makeItem(id: "item-nextup", type: "Episode")]))
+        _ = try await collector.waitForFirst { snap in
+            snap.rows.contains(where: { $0.id == "nextup" })
+        }
+        await capturedLatestGates["lib-7"]!.release(.success([makeItem(id: "item-lib-7")]))
+
+        let expectedWithoutResume = ["nextup"] + (1...9).map { "latest-lib-\($0)" }
+        let beforeResume = try await collector.waitForFirst { snap in
+            snap.rows.map(\.id) == expectedWithoutResume
+        }
+        XCTAssertTrue(beforeResume.isLoading)
+        let resumeStillWaiting = await resumeGate.isWaiting()
+        XCTAssertTrue(resumeStillWaiting, "Slow Resume must not block NextUp and all 9 Latest rows under concurrency 6")
+
+        // Now release Resume last; it must land first in canonical server order.
+        await resumeGate.release(.success([makeItem(id: "item-resume")]))
+        await controller.waitForCurrentRefresh()
+
+        let expectedAll = ["resume"] + expectedWithoutResume
+        let finalSnapshot = controller.currentSnapshot()
+        XCTAssertFalse(finalSnapshot.isLoading)
+        XCTAssertEqual(finalSnapshot.rows.map(\.id), expectedAll)
+
+        // Every emitted snapshot must preserve canonical server order.
+        let canonicalRank = Dictionary(uniqueKeysWithValues: expectedAll.enumerated().map { ($1, $0) })
+        let allSnapshots = await collector.allSnapshots()
+        for snap in allSnapshots {
+            let ranks = snap.rows.compactMap { canonicalRank[$0.id] }
+            XCTAssertEqual(ranks.count, snap.rows.count, "Unexpected row id in \(snap.rows.map(\.id))")
+            XCTAssertEqual(ranks, ranks.sorted(), "Out-of-order snapshot under concurrency 6: \(snap.rows.map(\.id))")
+        }
+
+        let peak = await concurrency.peak()
+        XCTAssertEqual(peak, 6, "Expected production default maxConcurrency of 6 to be enforced and reached")
+    }
+
+    // MARK: - F1: Legacy cache cleanup on explicit logout without affecting other accounts or unrelated files
+
+    func testF1_ExplicitLogoutRemovesLegacyAndHashedCachesAndLateResponseNeverRecreatesThem() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fm = FileManager.default
+        let sessionA = makeSession(serverId: "srv-a", userId: "user-a", serverURL: "https://a.example.invalid")
+        let sessionB = makeSession(serverId: "srv-b", userId: "user-b", serverURL: "https://b.example.invalid")
+
+        let libA = makeLibrary(id: "lib-a", name: "Library A")
+        let libB = makeLibrary(id: "lib-b", name: "Library B")
+
+        let legacyRowsA = [VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "legacy-a")])]
+        let legacyRowsB = [VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "legacy-b")])]
+        let legacyFileA = root.appendingPathComponent("home_srv-a_user-a.json")
+        let legacyFileB = root.appendingPathComponent("home_srv-b_user-b.json")
+        let unrelatedFile = root.appendingPathComponent("unrelated.json")
+        try JSONEncoder().encode(legacyRowsA).write(to: legacyFileA)
+        try JSONEncoder().encode(legacyRowsB).write(to: legacyFileB)
+        try Data("{}".utf8).write(to: unrelatedFile)
+
+        // Seed hashed home + libraries caches for both A and B.
+        cache.saveLibraries([libA], session: sessionA)
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "hashed-a")])], session: sessionA)
+        cache.saveLibraries([libB], session: sessionB)
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "hashed-b")])], session: sessionB)
+
+        let viewsGate = AsyncGate<[VeleItem]>()
+        let resumeGate = AsyncGate<[VeleItem]>()
+        let nextUpGate = AsyncGate<[VeleItem]>()
+        let latestGate = AsyncGate<[VeleItem]>()
+        defer {
+            Task {
+                await viewsGate.releaseIfNeeded(.success([]))
+                await resumeGate.releaseIfNeeded(.success([]))
+                await nextUpGate.releaseIfNeeded(.success([]))
+                await latestGate.releaseIfNeeded(.success([]))
+            }
+        }
+
+        let finishedStubs = CountdownLatch(target: 4)
+        let stubA = StubHomeDataSource(
+            views: {
+                defer { Task { await finishedStubs.countDown() } }
+                return try await viewsGate.wait()
+            },
+            resume: { _ in
+                defer { Task { await finishedStubs.countDown() } }
+                return try await resumeGate.wait()
+            },
+            nextUp: { _ in
+                defer { Task { await finishedStubs.countDown() } }
+                return try await nextUpGate.wait()
+            },
+            latest: { _, _ in
+                defer { Task { await finishedStubs.countDown() } }
+                return try await latestGate.wait()
+            }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        controller.activate(session: sessionA, source: stubA)
+        try await viewsGate.waitUntilWaiting()
+        try await resumeGate.waitUntilWaiting()
+        try await nextUpGate.waitUntilWaiting()
+        try await latestGate.waitUntilWaiting()
+
+        // Explicit logout of account A must remove A's legacy home cache and hashed home + libraries caches.
+        _ = controller.logout(clearCache: true)
+
+        XCTAssertFalse(fm.fileExists(atPath: legacyFileA.path), "A's legacy home cache must be removed on explicit logout")
+        XCTAssertNil(cache.loadHome(session: sessionA), "A's hashed home cache must be removed on explicit logout")
+        XCTAssertNil(cache.loadLibraries(session: sessionA), "A's hashed libraries cache must be removed on explicit logout")
+
+        // B's legacy + hashed caches and unrelated files must remain intact.
+        XCTAssertTrue(fm.fileExists(atPath: legacyFileB.path), "B's legacy home cache must stay intact")
+        XCTAssertEqual(cache.loadHome(session: sessionB)?.flatMap { $0.items.map(\.id) }, ["hashed-b"])
+        XCTAssertEqual(cache.loadLibraries(session: sessionB)?.map(\.id), ["lib-b"])
+        XCTAssertTrue(fm.fileExists(atPath: unrelatedFile.path), "Unrelated file must stay intact")
+
+        // Late responses after logout must never recreate A's hashed or legacy caches.
+        await viewsGate.release(.success([libA]))
+        await resumeGate.release(.success([makeItem(id: "late-a-r")]))
+        await nextUpGate.release(.success([makeItem(id: "late-a-n")]))
+        await latestGate.release(.success([makeItem(id: "late-a-l")]))
+        try await finishedStubs.wait()
+        await Task.yield()
+
+        XCTAssertFalse(fm.fileExists(atPath: legacyFileA.path), "Late response must not recreate A's legacy cache")
+        XCTAssertNil(cache.loadHome(session: sessionA), "Late response must not recreate A's hashed home cache")
+        XCTAssertNil(cache.loadLibraries(session: sessionA), "Late response must not recreate A's hashed libraries cache")
+        XCTAssertTrue(fm.fileExists(atPath: legacyFileB.path))
+        XCTAssertEqual(cache.loadHome(session: sessionB)?.flatMap { $0.items.map(\.id) }, ["hashed-b"])
+        XCTAssertEqual(cache.loadLibraries(session: sessionB)?.map(\.id), ["lib-b"])
+    }
+
+    func testF1_AmbiguousOrMalformedKeysNeverDeleteUnrelatedFilesAndLegacyNeverLoadsIntoAnotherAccount() throws {
+        let fm = FileManager.default
+        let parentDir = fm.temporaryDirectory
+            .appendingPathComponent("vele-f1-parent-\(UUID().uuidString)", isDirectory: true)
+        let cacheRoot = parentDir.appendingPathComponent("cache", isDirectory: true)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: parentDir) }
+
+        let cache = VeleCache(root: cacheRoot)
+
+        // Outside file that traversal or symlink must never delete.
+        let outsideFile = parentDir.appendingPathComponent("outside.json")
+        try Data("outside".utf8).write(to: outsideFile)
+
+        // Ambiguous / malformed target files inside cacheRoot that must never be deleted.
+        let ambiguousUnderscore = cacheRoot.appendingPathComponent("home_a_b_c.json")
+        let emptyServerFile = cacheRoot.appendingPathComponent("home__user-a.json")
+        let emptyUserFile = cacheRoot.appendingPathComponent("home_srv-a_.json")
+        let dotFile = cacheRoot.appendingPathComponent("home_._user-a.json")
+        let dotDotFile = cacheRoot.appendingPathComponent("home_.._user-a.json")
+        let symlinkLegacy = cacheRoot.appendingPathComponent("home_srv-sym_user-sym.json")
+        let dirLegacy = cacheRoot.appendingPathComponent("home_srv-dir_user-dir.json")
+
+        for url in [ambiguousUnderscore, emptyServerFile, emptyUserFile, dotFile, dotDotFile] {
+            try Data("[]".utf8).write(to: url)
+        }
+        try fm.createSymbolicLink(at: symlinkLegacy, withDestinationURL: outsideFile)
+        try fm.createDirectory(at: dirLegacy, withIntermediateDirectories: true)
+
+        // Account B's intact caches.
+        let sessionB = makeSession(serverId: "srv-b", userId: "user-b", serverURL: "https://b.example.invalid")
+        let legacyFileB = cacheRoot.appendingPathComponent("home_srv-b_user-b.json")
+        try Data("[]".utf8).write(to: legacyFileB)
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "b-item")])], session: sessionB)
+        cache.saveLibraries([makeLibrary(id: "lib-b", name: "Library B")], session: sessionB)
+
+        let badSessions: [VeleSession] = [
+            makeSession(serverId: "a_b", userId: "c"),
+            makeSession(serverId: "a", userId: "b_c"),
+            makeSession(serverId: "", userId: "user-a"),
+            makeSession(serverId: "srv-a", userId: ""),
+            makeSession(serverId: "../outside", userId: "user-a"),
+            makeSession(serverId: "srv-a", userId: "../outside"),
+            makeSession(serverId: "srv/a", userId: "user-a"),
+            makeSession(serverId: "srv-a", userId: "user\\a"),
+            makeSession(serverId: ".", userId: "user-a"),
+            makeSession(serverId: "..", userId: "user-a"),
+            makeSession(serverId: "srv-sym", userId: "user-sym"),
+            makeSession(serverId: "srv-dir", userId: "user-dir"),
+        ]
+
+        for bad in badSessions {
+            cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "bad-item")])], session: bad)
+            cache.saveLibraries([makeLibrary(id: "lib-bad", name: "Bad")], session: bad)
+
+            cache.clear(session: bad)
+
+            // The session's own hashed caches are safely removed.
+            XCTAssertNil(cache.loadHome(session: bad))
+            XCTAssertNil(cache.loadLibraries(session: bad))
+        }
+
+        // None of the ambiguous, malformed, outside, symlink, directory, or B files were deleted.
+        XCTAssertTrue(fm.fileExists(atPath: outsideFile.path))
+        XCTAssertTrue(fm.fileExists(atPath: ambiguousUnderscore.path))
+        XCTAssertTrue(fm.fileExists(atPath: emptyServerFile.path))
+        XCTAssertTrue(fm.fileExists(atPath: emptyUserFile.path))
+        XCTAssertTrue(fm.fileExists(atPath: dotFile.path))
+        XCTAssertTrue(fm.fileExists(atPath: dotDotFile.path))
+        XCTAssertNotNil(try? fm.attributesOfItem(atPath: symlinkLegacy.path))
+        XCTAssertTrue(fm.fileExists(atPath: dirLegacy.path))
+        XCTAssertTrue(fm.fileExists(atPath: legacyFileB.path))
+        XCTAssertEqual(cache.loadHome(session: sessionB)?.flatMap { $0.items.map(\.id) }, ["b-item"])
+        XCTAssertEqual(cache.loadLibraries(session: sessionB)?.map(\.id), ["lib-b"])
+
+        // Legacy file for account A must never be read into another account (or any session via loadHome).
+        let legacyOnlyA = cacheRoot.appendingPathComponent("home_srv-legacy_user-legacy.json")
+        try JSONEncoder().encode([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "legacy-secret")])])
+            .write(to: legacyOnlyA)
+        let sessionOtherURL = makeSession(
+            serverId: "srv-legacy",
+            userId: "user-legacy",
+            serverURL: "https://other.example.invalid"
+        )
+        XCTAssertNil(cache.loadHome(session: sessionOtherURL), "Legacy cache must never be read into another account")
+        XCTAssertEqual(cache.loadHome(session: sessionB)?.flatMap { $0.items.map(\.id) }, ["b-item"])
+    }
+
+    // MARK: - F2: Separate ownership of home errors and unrelated errors
+
+    func testF2_UnrelatedErrorSurvivesInFlightSnapshotsAndRefreshFinish() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1")
+
+        let viewsGate = AsyncGate<[VeleItem]>()
+        let resumeGate = AsyncGate<[VeleItem]>()
+        let nextUpGate = AsyncGate<[VeleItem]>()
+        let latestGate = AsyncGate<[VeleItem]>()
+        defer {
+            Task {
+                await viewsGate.releaseIfNeeded(.success([lib1]))
+                await resumeGate.releaseIfNeeded(.success([]))
+                await nextUpGate.releaseIfNeeded(.success([]))
+                await latestGate.releaseIfNeeded(.success([]))
+            }
+        }
+
+        let stub = StubHomeDataSource(
+            views: { try await viewsGate.wait() },
+            resume: { _ in try await resumeGate.wait() },
+            nextUp: { _ in try await nextUpGate.wait() },
+            latest: { _, _ in try await latestGate.wait() }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        let collector = SnapshotCollector(stream: controller.snapshots())
+        defer { collector.stop() }
+
+        var state = VeleHomeState()
+        let initial = controller.activate(session: session, source: stub)
+        state.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+        XCTAssertTrue(state.isLoading)
+
+        try await viewsGate.waitUntilWaiting()
+        try await resumeGate.waitUntilWaiting()
+        try await nextUpGate.waitUntilWaiting()
+
+        // Unrelated playback error occurs while home refresh is in flight.
+        state.setOtherError("无法构造播放地址")
+        XCTAssertEqual(state.otherError, "无法构造播放地址")
+        XCTAssertNil(state.homeError)
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+
+        await nextUpGate.release(.success([makeItem(id: "n1", type: "Episode")]))
+        let snap1 = try await collector.waitForFirst { $0.rows.contains(where: { $0.id == "nextup" }) }
+        state.applySnapshot(snap1, isCurrentGeneration: controller.isCurrentGeneration(snap1.generation))
+        XCTAssertEqual(state.otherError, "无法构造播放地址", "In-flight snapshot must not overwrite unrelated error")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+        XCTAssertNil(state.homeError)
+
+        await viewsGate.release(.success([lib1]))
+        try await latestGate.waitUntilWaiting()
+        await latestGate.release(.success([makeItem(id: "l1")]))
+        let snap2 = try await collector.waitForFirst { $0.rows.contains(where: { $0.id == "latest-lib-1" }) }
+        state.applySnapshot(snap2, isCurrentGeneration: controller.isCurrentGeneration(snap2.generation))
+        XCTAssertEqual(state.otherError, "无法构造播放地址")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+
+        await resumeGate.release(.success([makeItem(id: "r1")]))
+        await controller.waitForCurrentRefresh()
+
+        for snap in await collector.allSnapshots() {
+            state.applySnapshot(snap, isCurrentGeneration: controller.isCurrentGeneration(snap.generation))
+            XCTAssertEqual(state.otherError, "无法构造播放地址", "Every snapshot must preserve unrelated error")
+            XCTAssertEqual(state.errorText, "无法构造播放地址")
+            XCTAssertNil(state.homeError)
+        }
+
+        XCTAssertFalse(state.isLoading)
+        XCTAssertEqual(state.rows.map(\.id), ["resume", "nextup", "latest-lib-1"])
+    }
+
+    func testF2_UnrelatedErrorSurvivesManualRefreshStartSnapshotsAndFinish() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1")
+
+        let initialStub = StubHomeDataSource(
+            views: { [lib1] },
+            resume: { _ in [self.makeItem(id: "r1")] },
+            nextUp: { _ in [self.makeItem(id: "n1", type: "Episode")] },
+            latest: { _, _ in [self.makeItem(id: "l1")] }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        var state = VeleHomeState()
+        let initial = controller.activate(session: session, source: initialStub)
+        state.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+        await controller.waitForCurrentRefresh()
+        let settled = controller.currentSnapshot()
+        state.applySnapshot(settled, isCurrentGeneration: controller.isCurrentGeneration(settled.generation))
+        XCTAssertFalse(state.isLoading)
+        XCTAssertEqual(state.rows.map(\.id), ["resume", "nextup", "latest-lib-1"])
+
+        // Set unrelated error before manual refresh.
+        state.setOtherError("无法构造播放地址")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+
+        let refreshViewsGate = AsyncGate<[VeleItem]>()
+        let refreshResumeGate = AsyncGate<[VeleItem]>()
+        let refreshNextUpGate = AsyncGate<[VeleItem]>()
+        let refreshLatestGate = AsyncGate<[VeleItem]>()
+        defer {
+            Task {
+                await refreshViewsGate.releaseIfNeeded(.success([lib1]))
+                await refreshResumeGate.releaseIfNeeded(.success([]))
+                await refreshNextUpGate.releaseIfNeeded(.success([]))
+                await refreshLatestGate.releaseIfNeeded(.success([]))
+            }
+        }
+
+        let refreshStub = StubHomeDataSource(
+            views: { try await refreshViewsGate.wait() },
+            resume: { _ in try await refreshResumeGate.wait() },
+            nextUp: { _ in try await refreshNextUpGate.wait() },
+            latest: { _, _ in try await refreshLatestGate.wait() }
+        )
+
+        let collector = SnapshotCollector(stream: controller.snapshots())
+        defer { collector.stop() }
+
+        // Manual refresh start must not clear unrelated error.
+        let refreshStart = controller.refresh(session: session, source: refreshStub)
+        state.applySnapshot(refreshStart, isCurrentGeneration: controller.isCurrentGeneration(refreshStart.generation))
+        XCTAssertTrue(state.isLoading)
+        XCTAssertEqual(state.otherError, "无法构造播放地址", "Manual refresh start must not clear unrelated error")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+
+        try await refreshViewsGate.waitUntilWaiting()
+        await refreshViewsGate.release(.success([lib1]))
+        await refreshResumeGate.release(.success([makeItem(id: "r2")]))
+        await refreshNextUpGate.release(.success([makeItem(id: "n2", type: "Episode")]))
+        await refreshLatestGate.release(.success([makeItem(id: "l2")]))
+        await controller.waitForCurrentRefresh()
+
+        for snap in await collector.allSnapshots() {
+            state.applySnapshot(snap, isCurrentGeneration: controller.isCurrentGeneration(snap.generation))
+            XCTAssertEqual(state.otherError, "无法构造播放地址", "Manual refresh snapshots and finish must not clear unrelated error")
+            XCTAssertEqual(state.errorText, "无法构造播放地址")
+        }
+
+        let finalSnap = controller.currentSnapshot()
+        state.applySnapshot(finalSnap, isCurrentGeneration: controller.isCurrentGeneration(finalSnap.generation))
+        XCTAssertFalse(state.isLoading)
+        XCTAssertEqual(state.otherError, "无法构造播放地址")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+        XCTAssertNil(state.homeError)
+        XCTAssertEqual(state.rows.flatMap { $0.items.map(\.id) }, ["r2", "n2", "l2"])
+    }
+
+    func testF2_SuccessfulHomeSnapshotClearsOnlyHomeErrorAndRetryAndResetWork() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1")
+        let networkFailure = NSError(
+            domain: "HomeLoaderTests",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "synthetic offline"]
+        )
+
+        let failingStub = StubHomeDataSource(
+            views: { throw networkFailure },
+            resume: { _ in throw networkFailure },
+            nextUp: { _ in throw networkFailure },
+            latest: { _, _ in throw networkFailure }
+        )
+        let succeedingStub = StubHomeDataSource(
+            views: { [lib1] },
+            resume: { _ in [self.makeItem(id: "r1")] },
+            nextUp: { _ in [self.makeItem(id: "n1", type: "Episode")] },
+            latest: { _, _ in [self.makeItem(id: "l1")] }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        var state = VeleHomeState()
+
+        // 1. Cold home failure sets homeError (and errorText).
+        let failStart = controller.activate(session: session, source: failingStub)
+        state.applySnapshot(failStart, isCurrentGeneration: controller.isCurrentGeneration(failStart.generation))
+        await controller.waitForCurrentRefresh()
+        let failEnd = controller.currentSnapshot()
+        state.applySnapshot(failEnd, isCurrentGeneration: controller.isCurrentGeneration(failEnd.generation))
+
+        XCTAssertFalse(state.isLoading)
+        XCTAssertTrue(state.rows.isEmpty)
+        XCTAssertNotNil(state.homeError)
+        XCTAssertNil(state.otherError)
+        XCTAssertEqual(state.errorText, state.homeError)
+
+        // 2. Legitimate home retry clears homeError at start and succeeds cleanly.
+        let retryStart = controller.refresh(session: session, source: succeedingStub)
+        state.applySnapshot(retryStart, isCurrentGeneration: controller.isCurrentGeneration(retryStart.generation))
+        XCTAssertTrue(state.isLoading)
+        XCTAssertNil(state.homeError, "Legitimate home retry must clear previous home error")
+        XCTAssertNil(state.errorText)
+
+        await controller.waitForCurrentRefresh()
+        let retryEnd = controller.currentSnapshot()
+        state.applySnapshot(retryEnd, isCurrentGeneration: controller.isCurrentGeneration(retryEnd.generation))
+        XCTAssertFalse(state.isLoading)
+        XCTAssertNil(state.homeError)
+        XCTAssertNil(state.errorText)
+        XCTAssertEqual(state.rows.map(\.id), ["resume", "nextup", "latest-lib-1"])
+
+        // 3. When both homeError and otherError exist, a successful home refresh clears ONLY homeError.
+        let session2 = makeSession(serverId: "srv-2", userId: "user-2")
+        state.resetForSessionChange()
+        let fail2Start = controller.activate(session: session2, source: failingStub)
+        state.applySnapshot(fail2Start, isCurrentGeneration: controller.isCurrentGeneration(fail2Start.generation))
+        await controller.waitForCurrentRefresh()
+        let fail2End = controller.currentSnapshot()
+        state.applySnapshot(fail2End, isCurrentGeneration: controller.isCurrentGeneration(fail2End.generation))
+        XCTAssertNotNil(state.homeError)
+
+        state.setOtherError("无法构造播放地址")
+        XCTAssertNotNil(state.homeError, "Setting an unrelated error must not erase homeError")
+        XCTAssertEqual(state.otherError, "无法构造播放地址")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+
+        let retry2Start = controller.refresh(session: session2, source: succeedingStub)
+        state.applySnapshot(retry2Start, isCurrentGeneration: controller.isCurrentGeneration(retry2Start.generation))
+        XCTAssertNil(state.homeError, "Home retry clears homeError")
+        XCTAssertEqual(state.otherError, "无法构造播放地址", "Home retry must preserve unrelated error")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+
+        await controller.waitForCurrentRefresh()
+        let retry2End = controller.currentSnapshot()
+        state.applySnapshot(retry2End, isCurrentGeneration: controller.isCurrentGeneration(retry2End.generation))
+        XCTAssertNil(state.homeError)
+        XCTAssertEqual(state.otherError, "无法构造播放地址", "Successful home snapshot must clear only homeError")
+        XCTAssertEqual(state.errorText, "无法构造播放地址")
+        XCTAssertEqual(state.rows.map(\.id), ["resume", "nextup", "latest-lib-1"])
+
+        // 4. Stale snapshot must not mutate either error or rows.
+        let appliedStale = state.applySnapshot(fail2End, isCurrentGeneration: false)
+        XCTAssertFalse(appliedStale)
+        XCTAssertNil(state.homeError)
+        XCTAssertEqual(state.otherError, "无法构造播放地址")
+
+        // 5. Clearing otherError clears only otherError; session reset clears both errors.
+        state.setOtherError(nil)
+        XCTAssertNil(state.otherError)
+        XCTAssertNil(state.errorText)
+
+        state.setOtherError("无法构造播放地址")
+        let staleHomeFail = VeleHomeSnapshot(
+            generation: retry2End.generation,
+            session: session2,
+            rows: [],
+            libraries: [],
+            isLoading: false,
+            fromCache: false,
+            errorMessage: "连接失败：synthetic"
+        )
+        state.applySnapshot(staleHomeFail, isCurrentGeneration: true)
+        XCTAssertEqual(state.homeError, "连接失败：synthetic")
+        XCTAssertEqual(state.otherError, "无法构造播放地址")
+
+        _ = controller.logout(clearCache: true)
+        state.resetForSessionChange()
+        XCTAssertNil(state.homeError)
+        XCTAssertNil(state.otherError)
+        XCTAssertNil(state.errorText)
+        XCTAssertTrue(state.rows.isEmpty)
+        XCTAssertFalse(state.isLoading)
+    }
 }
 
 // MARK: - Deterministic Async Test Helpers
@@ -663,6 +1278,24 @@ private actor FetchCounter {
     private var counts: [String: Int] = [:]
     func increment(_ key: String) { counts[key, default: 0] += 1 }
     func count(for key: String) -> Int { counts[key, default: 0] }
+}
+
+private actor ConcurrencyTracker {
+    private var current = 0
+    private var maxSeen = 0
+
+    func enter() {
+        current += 1
+        if current > maxSeen {
+            maxSeen = current
+        }
+    }
+
+    func leave() {
+        current = max(0, current - 1)
+    }
+
+    func peak() -> Int { maxSeen }
 }
 
 private actor CountdownLatch {

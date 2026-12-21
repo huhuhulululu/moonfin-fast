@@ -53,6 +53,58 @@ public final class VeleCache: @unchecked Sendable {
         root.appendingPathComponent("libraries_\(sessionKey(session)).json")
     }
 
+    private func isValidLegacyKeyComponent(_ value: String) -> Bool {
+        guard !value.isEmpty,
+              !value.hasPrefix("."),
+              !value.hasSuffix("."),
+              !value.contains("..") else {
+            return false
+        }
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            let isDigit = (0x30...0x39).contains(v)
+            let isUpper = (0x41...0x5A).contains(v)
+            let isLower = (0x61...0x7A).contains(v)
+            if !(isDigit || isUpper || isLower || scalar == "-" || scalar == ".") {
+                return false
+            }
+        }
+        return true
+    }
+
+    internal func legacyHomeFile(_ session: VeleSession) -> URL? {
+        guard isValidLegacyKeyComponent(session.serverId),
+              isValidLegacyKeyComponent(session.userId) else {
+            return nil
+        }
+        let filename = "home_\(session.serverId)_\(session.userId).json"
+        let candidate = root.appendingPathComponent(filename, isDirectory: false)
+        let standardizedRootPath = root.standardizedFileURL.path
+        let standardizedCandidate = candidate.standardizedFileURL
+        guard standardizedCandidate.lastPathComponent == filename,
+              standardizedCandidate.deletingLastPathComponent().path == standardizedRootPath else {
+            return nil
+        }
+        let resolvedRootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedParentPath = standardizedCandidate
+            .deletingLastPathComponent()
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        guard resolvedParentPath == resolvedRootPath else {
+            return nil
+        }
+        return standardizedCandidate
+    }
+
+    private func removeRegularFileIfPresent(at url: URL) {
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            return
+        }
+        try? fm.removeItem(at: url)
+    }
+
     public func loadHome(session: VeleSession) -> [VeleHomeRow]? {
         lock.withLock {
             guard let data = try? Data(contentsOf: homeFile(session)) else { return nil }
@@ -85,6 +137,9 @@ public final class VeleCache: @unchecked Sendable {
         lock.withLock {
             try? fm.removeItem(at: homeFile(session))
             try? fm.removeItem(at: librariesFile(session))
+            if let legacy = legacyHomeFile(session) {
+                removeRegularFileIfPresent(at: legacy)
+            }
         }
     }
 }

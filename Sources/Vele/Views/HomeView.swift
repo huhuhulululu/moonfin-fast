@@ -36,7 +36,7 @@ struct HomeView: View {
 
     @ViewBuilder
     private func searchContent(_ searchState: HomeSearchState) -> some View {
-        if searchState.isSearching {
+        if searchCoordinator.isSearching {
             VStack(spacing: 12) {
                 ProgressView()
                 Text("正在搜索“\(searchState.activeQuery)”…")
@@ -65,7 +65,7 @@ struct HomeView: View {
                 .accessibilityLabel("清除搜索")
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if state.searchResults.isEmpty && searchState.hasCompletedSearch {
+        } else if searchCoordinator.searchResults.isEmpty && searchState.hasCompletedSearch {
             ContentUnavailableView {
                 Label("未找到相关内容", systemImage: "magnifyingglass")
             } description: {
@@ -82,7 +82,7 @@ struct HomeView: View {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     SearchGridView(
                         title: "搜索：\(searchState.activeQuery)",
-                        items: state.searchResults
+                        items: searchCoordinator.searchResults
                     )
                 }
                 .padding(.vertical, 20)

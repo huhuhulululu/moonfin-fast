@@ -37,7 +37,7 @@ enum HomeWindowSearchFocus {
     }
 
     private static func activeWindow() -> NSWindow? {
-        NSApp.keyWindow ?? NSApp.mainWindow
+        NSApp?.keyWindow ?? NSApp?.mainWindow
     }
 
     private static func toolbarSearchItem(in window: NSWindow) -> NSSearchToolbarItem? {

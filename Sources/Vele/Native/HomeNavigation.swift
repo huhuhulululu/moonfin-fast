@@ -4,11 +4,20 @@ import VeleCore
 
 @MainActor
 final class HomeSearchCoordinator: ObservableObject {
-    @Published private(set) var searchState = HomeSearchState()
+    typealias SearchHandler = @MainActor (String) async throws -> [VeleItem]
 
+    @Published private(set) var searchState = HomeSearchState()
+    @Published private(set) var searchResults: [VeleItem] = []
+    @Published private(set) var isSearching = false
+
+    private let customPerformSearch: SearchHandler?
     private weak var boundAppState: AppState?
     private var flow: HomeSearchFlow<VeleItem>?
     private var sessionCancellable: AnyCancellable?
+
+    init(performSearch: SearchHandler? = nil) {
+        self.customPerformSearch = performSearch
+    }
 
     func bind(appState: AppState) {
         if boundAppState === appState, flow != nil {
@@ -22,6 +31,12 @@ final class HomeSearchCoordinator: ObservableObject {
         sessionCancellable = nil
         flow?.cancelAll()
         boundAppState = appState
+        let performSearch = self.customPerformSearch ?? { [weak appState] query in
+            guard let client = appState?.client else {
+                throw VeleError.http(-1, "未连接服务器")
+            }
+            return try await client.items(searchTerm: query, limit: 60)
+        }
         flow = HomeSearchFlow<VeleItem>(
             currentSession: { [weak appState] in
                 HomeSearchSessionKey(session: appState?.session)
@@ -29,18 +44,13 @@ final class HomeSearchCoordinator: ObservableObject {
             onStateChange: { [weak self] newState in
                 self?.searchState = newState
             },
-            onResultsChange: { [weak appState] items in
-                appState?.searchResults = items
+            onResultsChange: { [weak self] items in
+                self?.searchResults = items
             },
-            onLoadingChange: { [weak appState] loading in
-                appState?.searching = loading
+            onLoadingChange: { [weak self] loading in
+                self?.isSearching = loading
             },
-            performSearch: { [weak appState] query in
-                guard let client = appState?.client else {
-                    throw VeleError.http(-1, "未连接服务器")
-                }
-                return try await client.items(searchTerm: query, limit: 60)
-            },
+            performSearch: performSearch,
             performRefresh: { [weak appState] in
                 await appState?.refresh()
             }
@@ -87,8 +97,9 @@ final class HomeSearchCoordinator: ObservableObject {
         flow?.focusSearch()
     }
 
-    func submitSearch() {
-        _ = flow?.submitSearch()
+    @discardableResult
+    func submitSearch() -> HomeSearchToken? {
+        flow?.submitSearch()
     }
 
     func clearSearch() {
@@ -105,12 +116,17 @@ final class HomeSearchCoordinator: ObservableObject {
         _ = flow?.refresh()
     }
 
-    func retry(hasHomeError: Bool) {
-        _ = flow?.retry(hasHomeError: hasHomeError)
+    @discardableResult
+    func retry(hasHomeError: Bool) -> HomeRetryAction {
+        flow?.retry(hasHomeError: hasHomeError) ?? .none
     }
 
     func cancelAll() {
         flow?.cancelAll()
+    }
+
+    func waitForSearchCompletion(of token: HomeSearchToken) async {
+        await flow?.waitForCompletion(of: token)
     }
 }
 
@@ -129,7 +145,7 @@ struct HomeNavigation<Content: View>: View {
                         firstPaintMs: state.firstPaintMs,
                         refreshMs: state.refreshMs,
                         isHomeLoading: state.isLoading,
-                        isSearching: coordinator.searchState.isSearching,
+                        isSearching: coordinator.isSearching,
                         isShowingSearch: coordinator.searchState.isShowingSearch,
                         onClearSearch: { coordinator.clearSearch() },
                         onRefresh: { coordinator.refreshHome() },

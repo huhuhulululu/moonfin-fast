@@ -39,6 +39,11 @@ targets += [
         path: "Sources/Vele",
         linkerSettings: [.linkedFramework("AVKit")]
     ),
+    .testTarget(
+        name: "VeleTests",
+        dependencies: ["Vele", "VeleCore"],
+        path: "Tests/VeleTests"
+    ),
 ]
 #endif
 

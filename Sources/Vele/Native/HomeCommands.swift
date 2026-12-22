@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VeleCore
 
 @MainActor
 enum HomeWindowSearchFocus {
@@ -46,18 +47,35 @@ enum HomeWindowSearchFocus {
 
 @MainActor
 final class HomeKeyMonitor: ObservableObject {
-    var canHandleEscape: () -> Bool = { false }
-    var isModalPresented: () -> Bool = { false }
-    var onFocusSearch: () -> Void = {}
-    var onEscape: () -> Void = {}
+    var canHandleEscape: () -> Bool {
+        get { eventHandler.canHandleEscape }
+        set { eventHandler.canHandleEscape = newValue }
+    }
+    var isModalPresented: () -> Bool {
+        get { eventHandler.isModalPresented }
+        set { eventHandler.isModalPresented = newValue }
+    }
+    var onFocusSearch: () -> Void {
+        get { eventHandler.onFocusSearch }
+        set { eventHandler.onFocusSearch = newValue }
+    }
+    var onEscape: () -> Void {
+        get { eventHandler.onEscape }
+        set { eventHandler.onEscape = newValue }
+    }
 
+    private let eventHandler = HomeKeyEventHandler()
     private nonisolated(unsafe) var monitor: Any?
+
+    func setHostWindow(_ window: NSWindow?) {
+        eventHandler.setHostWindow(window)
+    }
 
     func start() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            return self.handle(event)
+            return self.eventHandler.handle(event)
         }
     }
 
@@ -73,31 +91,25 @@ final class HomeKeyMonitor: ObservableObject {
             NSEvent.removeMonitor(monitor)
         }
     }
+}
 
-    private func handle(_ event: NSEvent) -> NSEvent? {
-        guard !isModalPresented() else { return event }
-        if let window = event.window, window.sheetParent != nil {
-            return event
-        }
+private struct HomeHostWindowObserver: NSViewRepresentable {
+    let onWindowChange: (NSWindow?) -> Void
 
-        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+    func makeNSView(context: Context) -> HomeHostWindowTrackingView {
+        let view = HomeHostWindowTrackingView()
+        view.onWindowChange = onWindowChange
+        return view
+    }
 
-        // Cmd-F focuses toolbar search.
-        if flags == .command,
-           event.charactersIgnoringModifiers?.lowercased() == "f" {
-            onFocusSearch()
-            return nil
-        }
+    func updateNSView(_ nsView: HomeHostWindowTrackingView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        nsView.reportCurrentWindow()
+    }
 
-        // Escape clears search and restores home when search is active or focused.
-        if event.keyCode == 53,
-           flags.isEmpty,
-           canHandleEscape() {
-            onEscape()
-            return nil
-        }
-
-        return event
+    static func dismantleNSView(_ nsView: HomeHostWindowTrackingView, coordinator: ()) {
+        nsView.onWindowChange?(nil)
+        nsView.onWindowChange = nil
     }
 }
 
@@ -111,6 +123,14 @@ struct HomeCommandsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .background {
+                HomeHostWindowObserver { window in
+                    keyMonitor.setHostWindow(window)
+                }
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
             .background {
                 Button("聚焦搜索") {
                     onFocusSearch()

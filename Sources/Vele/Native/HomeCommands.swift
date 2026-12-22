@@ -4,18 +4,56 @@ import VeleCore
 
 @MainActor
 enum HomeWindowSearchFocus {
-    static func focusToolbarSearchField() {
-        applyFocus()
-        Task { @MainActor in
-            applyFocus()
+    typealias DeferredScheduler = (@escaping @MainActor () -> Void) -> Void
+    typealias FocusPerformer = @MainActor (NSWindow, NSSearchToolbarItem) -> Void
+    typealias EndInteractionPerformer = @MainActor (NSWindow, NSSearchToolbarItem) -> Void
+
+    static var scheduleDeferred: DeferredScheduler = defaultScheduleDeferred
+    static var performFocus: FocusPerformer = defaultPerformFocus
+    static var performEndSearchInteraction: EndInteractionPerformer = defaultPerformEndSearchInteraction
+
+    static func focusToolbarSearchField(in window: NSWindow?) {
+        guard let window else { return }
+        applyFocus(in: window)
+        scheduleDeferred { [weak window] in
+            guard let window else { return }
+            applyFocus(in: window)
         }
     }
 
-    static func endToolbarSearchInteraction() {
-        guard let window = activeWindow(),
+    static func endToolbarSearchInteraction(in window: NSWindow?) {
+        guard let window,
               let searchItem = toolbarSearchItem(in: window) else {
             return
         }
+        performEndSearchInteraction(window, searchItem)
+    }
+
+    static func resetHooksForTesting() {
+        scheduleDeferred = defaultScheduleDeferred
+        performFocus = defaultPerformFocus
+        performEndSearchInteraction = defaultPerformEndSearchInteraction
+    }
+
+    private static func applyFocus(in window: NSWindow) {
+        guard let searchItem = toolbarSearchItem(in: window) else {
+            return
+        }
+        performFocus(window, searchItem)
+    }
+
+    static func defaultScheduleDeferred(_ work: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            work()
+        }
+    }
+
+    static func defaultPerformFocus(in window: NSWindow, searchItem: NSSearchToolbarItem) {
+        searchItem.beginSearchInteraction()
+        window.makeFirstResponder(searchItem.searchField)
+    }
+
+    static func defaultPerformEndSearchInteraction(in window: NSWindow, searchItem: NSSearchToolbarItem) {
         searchItem.endSearchInteraction()
         if let responder = window.firstResponder {
             if responder === searchItem.searchField {
@@ -25,19 +63,6 @@ enum HomeWindowSearchFocus {
                 window.makeFirstResponder(nil)
             }
         }
-    }
-
-    private static func applyFocus() {
-        guard let window = activeWindow(),
-              let searchItem = toolbarSearchItem(in: window) else {
-            return
-        }
-        searchItem.beginSearchInteraction()
-        window.makeFirstResponder(searchItem.searchField)
-    }
-
-    private static func activeWindow() -> NSWindow? {
-        NSApp?.keyWindow ?? NSApp?.mainWindow
     }
 
     private static func toolbarSearchItem(in window: NSWindow) -> NSSearchToolbarItem? {
@@ -116,6 +141,7 @@ private struct HomeHostWindowObserver: NSViewRepresentable {
 struct HomeCommandsModifier: ViewModifier {
     let canHandleEscape: Bool
     let isModalPresented: Bool
+    var onHostWindowChange: (NSWindow?) -> Void = { _ in }
     let onFocusSearch: () -> Void
     let onEscape: () -> Void
 
@@ -126,6 +152,7 @@ struct HomeCommandsModifier: ViewModifier {
             .background {
                 HomeHostWindowObserver { window in
                     keyMonitor.setHostWindow(window)
+                    onHostWindowChange(window)
                 }
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)

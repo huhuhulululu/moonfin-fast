@@ -21,6 +21,13 @@ jobs:
           plutil -lint Vele.app/Contents/Info.plist
       - name: Run player tests
         run: swift test --filter VelePlayerTests
+      - name: Run Vele tests
+        run: |
+          set -euo pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          swift test --filter VeleTests 2>&1 | tee "$log"
+          grep -Eq 'Executed [1-9][0-9]* tests?,' "$log"
 
   core-tests:
     runs-on: ubuntu-latest

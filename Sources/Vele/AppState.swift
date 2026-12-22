@@ -9,7 +9,9 @@ final class AppState: ObservableObject {
     @Published var rows: [VeleHomeRow] = []
     @Published var libraries: [VeleItem] = []
     @Published var isLoading = false
-    @Published var errorText: String?
+    @Published private(set) var homeError: String?
+    @Published private(set) var otherError: String?
+    @Published private(set) var errorText: String?
     @Published var searchResults: [VeleItem] = []
     @Published var searching = false
     @Published var detail: VeleItem?
@@ -19,20 +21,34 @@ final class AppState: ObservableObject {
 
     let launchUptime = ProcessInfo.processInfo.systemUptime
     var client: VeleClient?
+    private let homeController = VeleHomeController(cache: VeleCache.shared)
+    private var homeState = VeleHomeState()
+    private var snapshotTask: Task<Void, Never>?
+    private var refreshStartUptime: TimeInterval?
 
     init() {
         veleMigrateLegacyDefaults()
+        let stream = homeController.snapshots()
+        snapshotTask = Task { [weak self] in
+            for await snapshot in stream {
+                guard let self else { break }
+                self.applySnapshot(snapshot)
+            }
+        }
         if let data = UserDefaults.standard.data(forKey: veleSessionKey),
            let s = try? JSONDecoder().decode(VeleSession.self, from: data),
            let url = URL(string: s.serverURL) {
+            let c = VeleClient(baseURL: url, session: s)
             session = s
-            client = VeleClient(baseURL: url, session: s)
-            if let cached = VeleCache.shared.loadHome(session: s) {
-                rows = cached
-                firstPaintMs = Int((ProcessInfo.processInfo.systemUptime - launchUptime) * 1000)
-            }
+            client = c
+            refreshStartUptime = ProcessInfo.processInfo.systemUptime
+            let initial = homeController.activate(session: s, source: c)
+            applySnapshot(initial)
         }
-        Task { await self.refresh() }
+    }
+
+    deinit {
+        snapshotTask?.cancel()
     }
 
     func login(server: String, username: String, password: String) async throws {
@@ -44,65 +60,77 @@ final class AppState: ObservableObject {
         if let data = try? JSONEncoder().encode(newSession) {
             UserDefaults.standard.set(data, forKey: veleSessionKey)
         }
+        let newClient = VeleClient(baseURL: url, session: newSession)
         session = newSession
-        client = VeleClient(baseURL: url, session: newSession)
-        rows = []
-        libraries = []
-        firstPaintMs = -1
-        refreshMs = -1
-        await refresh()
-    }
-
-    func logout() {
-        if let s = session { VeleCache.shared.clear(session: s) }
-        UserDefaults.standard.removeObject(forKey: veleSessionKey)
-        session = nil
-        client = nil
-        rows = []
-        libraries = []
+        client = newClient
+        homeState.resetForSessionChange()
+        syncHomeState()
         searchResults = []
         detail = nil
         playback = nil
-        errorText = nil
+        firstPaintMs = -1
+        refreshMs = -1
+        refreshStartUptime = ProcessInfo.processInfo.systemUptime
+        let initial = homeController.activate(session: newSession, source: newClient)
+        applySnapshot(initial)
+        await homeController.waitForCurrentRefresh()
     }
 
-    private func applyRow(_ r: VeleRowResult) {
-        let row = VeleHomeRow(id: r.id, title: r.title, items: r.items)
-        if let i = rows.firstIndex(where: { $0.id == row.id }) {
-            rows[i] = row
-        } else {
-            rows.append(row)
+    func logout() {
+        let previousSession = session
+        homeController.logout(clearCache: true)
+        if let previousSession {
+            VeleCache.shared.clear(session: previousSession)
         }
-        if firstPaintMs < 0 {
+        UserDefaults.standard.removeObject(forKey: veleSessionKey)
+        session = nil
+        client = nil
+        homeState.resetForSessionChange()
+        syncHomeState()
+        searchResults = []
+        detail = nil
+        playback = nil
+        firstPaintMs = -1
+        refreshMs = -1
+        refreshStartUptime = nil
+    }
+
+    func setOtherError(_ message: String?) {
+        homeState.setOtherError(message)
+        syncHomeState()
+    }
+
+    private func syncHomeState() {
+        rows = homeState.rows
+        libraries = homeState.libraries
+        isLoading = homeState.isLoading
+        homeError = homeState.homeError
+        otherError = homeState.otherError
+        errorText = homeState.errorText
+    }
+
+    private func applySnapshot(_ snapshot: VeleHomeSnapshot) {
+        guard homeState.applySnapshot(
+            snapshot,
+            isCurrentGeneration: homeController.isCurrentGeneration(snapshot.generation)
+        ) else { return }
+        syncHomeState()
+        if !snapshot.rows.isEmpty && firstPaintMs < 0 {
             firstPaintMs = Int((ProcessInfo.processInfo.systemUptime - launchUptime) * 1000)
+        }
+        if !snapshot.isLoading, let t0 = refreshStartUptime {
+            refreshMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
+            refreshStartUptime = nil
         }
     }
 
     func refresh() async {
         guard let client = self.client, let session = self.session else { return }
         if isLoading { return }
-        isLoading = true
-        errorText = nil
-        let t0 = ProcessInfo.processInfo.systemUptime
-
-        do {
-            libraries = try await client.views()
-        } catch {
-            errorText = "连接失败：\(error.localizedDescription)"
-            isLoading = false
-            return
-        }
-
-        let specs = VeleHomeLoader.rowSpecs(client: client, libraries: libraries)
-        await VeleHomeLoader.loadRows(specs: specs, maxConcurrency: 6) { [weak self] result in
-            await MainActor.run {
-                self?.applyRow(result)
-            }
-        }
-
-        refreshMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
-        VeleCache.shared.saveHome(rows, session: session)
-        isLoading = false
+        refreshStartUptime = ProcessInfo.processInfo.systemUptime
+        let initial = homeController.refresh(session: session, source: client)
+        applySnapshot(initial)
+        await homeController.waitForCurrentRefresh()
     }
 
     func search(_ term: String) async {
@@ -155,9 +183,10 @@ final class AppState: ObservableObject {
             transcodingURL: transcodingURL,
             playSessionId: playSessionId
         ) else {
-            errorText = "无法构造播放地址"
+            setOtherError("无法构造播放地址")
             return
         }
+        setOtherError(nil)
         // 服务端转码/封装被关（TranscodingUrl 为空）且容器 AVPlayer 不认（mkv 等）→ 走本地 ffmpeg 转封装
         let c = container.lowercased()
         let directContainer = c.contains("mp4") || c.contains("m4v") || c.contains("mov")

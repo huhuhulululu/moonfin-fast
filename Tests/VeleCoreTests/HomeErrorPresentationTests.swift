@@ -4,6 +4,92 @@ import XCTest
 
 final class HomeErrorPresentationTests: XCTestCase {
 
+    private struct WaitTimeoutError: LocalizedError {
+        let description: String
+        var errorDescription: String? { description }
+    }
+
+    private final class BoundedWaitState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private var opTask: Task<Void, Never>?
+        private var timeoutTask: Task<Void, Never>?
+        private var continuation: CheckedContinuation<Void, Error>?
+
+        func start(
+            continuation: CheckedContinuation<Void, Error>,
+            timeoutNanos: UInt64,
+            timeoutMessage: String,
+            operation: @escaping @Sendable () async -> Void
+        ) {
+            lock.withLock {
+                self.continuation = continuation
+            }
+            let op = Task { [weak self] in
+                await operation()
+                self?.complete(with: .success(()))
+            }
+            let timer = Task { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: timeoutNanos)
+                } catch {
+                    return
+                }
+                self?.complete(with: .failure(WaitTimeoutError(description: timeoutMessage)))
+            }
+            let alreadyDone: Bool = lock.withLock {
+                self.opTask = op
+                self.timeoutTask = timer
+                return resumed
+            }
+            if alreadyDone {
+                op.cancel()
+                timer.cancel()
+            }
+        }
+
+        private func complete(with result: Result<Void, Error>) {
+            let (cont, op, timer): (
+                CheckedContinuation<Void, Error>?,
+                Task<Void, Never>?,
+                Task<Void, Never>?
+            ) = lock.withLock {
+                guard !resumed else { return (nil, nil, nil) }
+                resumed = true
+                let c = continuation
+                continuation = nil
+                let o = opTask
+                let t = timeoutTask
+                opTask = nil
+                timeoutTask = nil
+                return (c, o, t)
+            }
+            if case .failure = result {
+                op?.cancel()
+            }
+            timer?.cancel()
+            cont?.resume(with: result)
+        }
+    }
+
+    private static func awaitBounded(
+        seconds: TimeInterval = 5,
+        description: String,
+        operation: @escaping @Sendable () async -> Void
+    ) async throws {
+        let timeoutNanos = UInt64(max(0.05, seconds) * 1_000_000_000)
+        let message = "Timed out after \(seconds)s waiting for \(description)"
+        let state = BoundedWaitState()
+        try await withCheckedThrowingContinuation { continuation in
+            state.start(
+                continuation: continuation,
+                timeoutNanos: timeoutNanos,
+                timeoutMessage: message,
+                operation: operation
+            )
+        }
+    }
+
     private enum SyntheticError: LocalizedError {
         case homeUnavailable
         case searchUnavailable
@@ -21,6 +107,7 @@ final class HomeErrorPresentationTests: XCTestCase {
     private final class CountingHomeDataSource: VeleHomeDataSource, @unchecked Sendable {
         private let lock = NSLock()
         private var shouldFailViews: Bool
+        private var shouldFailRows: Bool
         private var libraries: [VeleItem]
         private var resumeItems: [VeleItem]
         private var nextUpItems: [VeleItem]
@@ -33,12 +120,14 @@ final class HomeErrorPresentationTests: XCTestCase {
 
         init(
             shouldFailViews: Bool = false,
+            shouldFailRows: Bool = false,
             libraries: [VeleItem] = [],
             resumeItems: [VeleItem] = [],
             nextUpItems: [VeleItem] = [],
             latestByParent: [String: [VeleItem]] = [:]
         ) {
             self.shouldFailViews = shouldFailViews
+            self.shouldFailRows = shouldFailRows
             self.libraries = libraries
             self.resumeItems = resumeItems
             self.nextUpItems = nextUpItems
@@ -47,6 +136,7 @@ final class HomeErrorPresentationTests: XCTestCase {
 
         func configure(
             shouldFailViews: Bool,
+            shouldFailRows: Bool = false,
             libraries: [VeleItem] = [],
             resumeItems: [VeleItem] = [],
             nextUpItems: [VeleItem] = [],
@@ -54,6 +144,7 @@ final class HomeErrorPresentationTests: XCTestCase {
         ) {
             lock.withLock {
                 self.shouldFailViews = shouldFailViews
+                self.shouldFailRows = shouldFailRows
                 self.libraries = libraries
                 self.resumeItems = resumeItems
                 self.nextUpItems = nextUpItems
@@ -90,24 +181,36 @@ final class HomeErrorPresentationTests: XCTestCase {
         }
 
         func resume(limit: Int) async throws -> [VeleItem] {
-            lock.withLock {
+            let (fail, items): (Bool, [VeleItem]) = lock.withLock {
                 _resumeCalls += 1
-                return resumeItems
+                return (shouldFailRows, resumeItems)
             }
+            if fail {
+                throw SyntheticError.homeUnavailable
+            }
+            return items
         }
 
         func nextUp(limit: Int) async throws -> [VeleItem] {
-            lock.withLock {
+            let (fail, items): (Bool, [VeleItem]) = lock.withLock {
                 _nextUpCalls += 1
-                return nextUpItems
+                return (shouldFailRows, nextUpItems)
             }
+            if fail {
+                throw SyntheticError.homeUnavailable
+            }
+            return items
         }
 
         func latest(parentId: String, limit: Int) async throws -> [VeleItem] {
-            lock.withLock {
+            let (fail, items): (Bool, [VeleItem]) = lock.withLock {
                 _latestCalls += 1
-                return latestByParent[parentId] ?? []
+                return (shouldFailRows, latestByParent[parentId] ?? [])
             }
+            if fail {
+                throw SyntheticError.homeUnavailable
+            }
+            return items
         }
     }
 
@@ -158,7 +261,11 @@ final class HomeErrorPresentationTests: XCTestCase {
                 },
                 performRefresh: { [weak self] in
                     guard let self else { return }
-                    await self.refreshHome()
+                    do {
+                        try await self.refreshHome()
+                    } catch {
+                        XCTFail("Bounded wait failed during searchFlow refresh: \(error.localizedDescription)")
+                    }
                 }
             )
         }
@@ -176,19 +283,47 @@ final class HomeErrorPresentationTests: XCTestCase {
             )
         }
 
-        func activateHome() async {
+        func activateHome() async throws {
             let initial = controller.activate(session: session, source: dataSource)
             applySnapshot(initial)
-            await controller.waitForCurrentRefresh()
+            let controller = self.controller
+            try await HomeErrorPresentationTests.awaitBounded(
+                description: "VeleHomeController activate refresh"
+            ) {
+                await controller.waitForCurrentRefresh()
+            }
             applySnapshot(controller.currentSnapshot())
         }
 
-        func refreshHome() async {
+        func refreshHome() async throws {
             if homeState.isLoading { return }
             let initial = controller.refresh(session: session, source: dataSource)
             applySnapshot(initial)
-            await controller.waitForCurrentRefresh()
+            let controller = self.controller
+            try await HomeErrorPresentationTests.awaitBounded(
+                description: "VeleHomeController refresh"
+            ) {
+                await controller.waitForCurrentRefresh()
+            }
             applySnapshot(controller.currentSnapshot())
+        }
+
+        func waitForSearchFlowRefresh() async throws {
+            let flow = self.searchFlow!
+            try await HomeErrorPresentationTests.awaitBounded(
+                description: "HomeSearchFlow refresh completion"
+            ) { @MainActor in
+                await flow.waitForRefresh()
+            }
+        }
+
+        func waitForSearchCompletion(of token: HomeSearchToken) async throws {
+            let flow = self.searchFlow!
+            try await HomeErrorPresentationTests.awaitBounded(
+                description: "HomeSearchFlow search completion for '\(token.query)'"
+            ) { @MainActor in
+                await flow.waitForCompletion(of: token)
+            }
         }
 
         func presentation() -> HomeErrorPresentation {
@@ -217,7 +352,7 @@ final class HomeErrorPresentationTests: XCTestCase {
     // MARK: - E1: Other error only
 
     @MainActor
-    func testE1_OtherErrorOnlyWithoutRows_DoesNotShowFullPageFailureOrRefreshHome() async {
+    func testE1_OtherErrorOnlyWithoutRows_DoesNotShowFullPageFailureOrRefreshHome() async throws {
         let dataSource = CountingHomeDataSource(shouldFailViews: false)
         let harness = Harness(dataSource: dataSource)
         defer { harness.cleanup() }
@@ -237,7 +372,7 @@ final class HomeErrorPresentationTests: XCTestCase {
 
         for action in presentation.offeredActions {
             _ = harness.perform(action)
-            await harness.searchFlow.waitForRefresh()
+            try await harness.waitForSearchFlowRefresh()
         }
 
         XCTAssertEqual(
@@ -253,7 +388,7 @@ final class HomeErrorPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testE1_OtherErrorOnlyWithRows_DismissesWithoutRefreshingHome() async {
+    func testE1_OtherErrorOnlyWithRows_DismissesWithoutRefreshingHome() async throws {
         let lib = makeLibrary()
         let item = makeItem(id: "item-1")
         let dataSource = CountingHomeDataSource(
@@ -264,7 +399,7 @@ final class HomeErrorPresentationTests: XCTestCase {
         let harness = Harness(dataSource: dataSource)
         defer { harness.cleanup() }
 
-        await harness.activateHome()
+        try await harness.activateHome()
         XCTAssertFalse(harness.homeState.rows.isEmpty)
         XCTAssertNil(harness.homeState.homeError)
 
@@ -280,7 +415,7 @@ final class HomeErrorPresentationTests: XCTestCase {
 
         for action in presentation.offeredActions {
             _ = harness.perform(action)
-            await harness.searchFlow.waitForRefresh()
+            try await harness.waitForSearchFlowRefresh()
         }
 
         XCTAssertEqual(
@@ -296,12 +431,12 @@ final class HomeErrorPresentationTests: XCTestCase {
     // MARK: - E2: Home error only
 
     @MainActor
-    func testE2_HomeErrorOnlyWithoutRows_RetryRefreshesAndClearsHomeError() async {
+    func testE2_HomeErrorOnlyWithoutRows_RetryRefreshesAndClearsHomeError() async throws {
         let dataSource = CountingHomeDataSource(shouldFailViews: true)
         let harness = Harness(dataSource: dataSource)
         defer { harness.cleanup() }
 
-        await harness.activateHome()
+        try await harness.activateHome()
         XCTAssertTrue(harness.homeState.rows.isEmpty)
         XCTAssertNotNil(harness.homeState.homeError)
         XCTAssertNil(harness.homeState.otherError)
@@ -324,7 +459,7 @@ final class HomeErrorPresentationTests: XCTestCase {
         dataSource.resetCounts()
 
         let retryResult = harness.perform(presentation.fullPageHomeFailure!.action)
-        await harness.searchFlow.waitForRefresh()
+        try await harness.waitForSearchFlowRefresh()
 
         XCTAssertEqual(retryResult, .refreshHome)
         XCTAssertGreaterThan(dataSource.totalHomeCalls, 0)
@@ -335,7 +470,7 @@ final class HomeErrorPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testE2_HomeErrorOnlyWithRows_BannerRetryRefreshesAndClearsHomeError() async {
+    func testE2_HomeErrorOnlyWithRows_BannerRetryRefreshesAndClearsHomeError() async throws {
         let lib = makeLibrary()
         let item = makeItem(id: "item-1")
         let dataSource = CountingHomeDataSource(
@@ -366,7 +501,7 @@ final class HomeErrorPresentationTests: XCTestCase {
         XCTAssertEqual(presentation.banners.first?.action, .retryHome)
 
         let retryResult = harness.perform(presentation.banners[0].action)
-        await harness.searchFlow.waitForRefresh()
+        try await harness.waitForSearchFlowRefresh()
 
         XCTAssertEqual(retryResult, .refreshHome)
         XCTAssertGreaterThan(dataSource.totalHomeCalls, 0)
@@ -377,14 +512,13 @@ final class HomeErrorPresentationTests: XCTestCase {
     // MARK: - E3: Both home error and other error
 
     @MainActor
-    func testE3_BothErrorsWithoutRows_HomeRetryClearsOnlyHomeErrorAndKeepsOtherError() async {
+    func testE3_BothErrorsWithoutRows_HomeRetryClearsOnlyHomeErrorAndKeepsOtherError() async throws {
         let dataSource = CountingHomeDataSource(shouldFailViews: true)
         let harness = Harness(dataSource: dataSource)
         defer { harness.cleanup() }
 
-        await harness.activateHome()
-        let initialHomeError = try? XCTUnwrap(harness.homeState.homeError)
-        XCTAssertNotNil(initialHomeError)
+        try await harness.activateHome()
+        let initialHomeError = try XCTUnwrap(harness.homeState.homeError)
 
         harness.homeState.setOtherError("Synthetic playback error")
         let presentation = harness.presentation()
@@ -413,7 +547,7 @@ final class HomeErrorPresentationTests: XCTestCase {
         dataSource.resetCounts()
 
         let retryResult = harness.perform(presentation.fullPageHomeFailure!.action)
-        await harness.searchFlow.waitForRefresh()
+        try await harness.waitForSearchFlowRefresh()
 
         XCTAssertEqual(retryResult, .refreshHome)
         XCTAssertGreaterThan(dataSource.totalHomeCalls, 0)
@@ -432,12 +566,12 @@ final class HomeErrorPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testE3_BothErrorsWithoutRows_DismissingOtherErrorLeavesHomeErrorWithZeroCalls() async {
+    func testE3_BothErrorsWithoutRows_DismissingOtherErrorLeavesHomeErrorWithZeroCalls() async throws {
         let dataSource = CountingHomeDataSource(shouldFailViews: true)
         let harness = Harness(dataSource: dataSource)
         defer { harness.cleanup() }
 
-        await harness.activateHome()
+        try await harness.activateHome()
         guard let initialHomeError = harness.homeState.homeError else {
             return XCTFail("Expected homeError after failed activation")
         }
@@ -452,7 +586,7 @@ final class HomeErrorPresentationTests: XCTestCase {
 
         dataSource.resetCounts()
         let result = harness.perform(otherItem.action)
-        await harness.searchFlow.waitForRefresh()
+        try await harness.waitForSearchFlowRefresh()
 
         XCTAssertEqual(result, .none)
         XCTAssertEqual(
@@ -474,7 +608,7 @@ final class HomeErrorPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testE3_BothErrorsWithRows_ShownAsSeparateBannersWithIndependentActions() async {
+    func testE3_BothErrorsWithRows_ShownAsSeparateBannersWithIndependentActions() async throws {
         let lib = makeLibrary()
         let item = makeItem(id: "item-row")
         let dataSource = CountingHomeDataSource(
@@ -510,14 +644,14 @@ final class HomeErrorPresentationTests: XCTestCase {
 
         dataSource.resetCounts()
         _ = harness.perform(otherBanner.action)
-        await harness.searchFlow.waitForRefresh()
+        try await harness.waitForSearchFlowRefresh()
         XCTAssertEqual(dataSource.totalHomeCalls, 0)
         XCTAssertNil(harness.homeState.otherError)
         XCTAssertEqual(harness.homeState.homeError, "Synthetic home banner failure")
 
         harness.homeState.setOtherError("Synthetic playback error")
         let retryResult = harness.perform(homeBanner.action)
-        await harness.searchFlow.waitForRefresh()
+        try await harness.waitForSearchFlowRefresh()
         XCTAssertEqual(retryResult, .refreshHome)
         XCTAssertGreaterThan(dataSource.totalHomeCalls, 0)
         XCTAssertNil(harness.homeState.homeError)
@@ -527,7 +661,7 @@ final class HomeErrorPresentationTests: XCTestCase {
     // MARK: - E4: Search error with and without home/other errors
 
     @MainActor
-    func testE4_SearchErrorRetry_RerunsSearchOnlyAcrossAllHomeErrorCombinations() async {
+    func testE4_SearchErrorRetry_RerunsSearchOnlyAcrossAllHomeErrorCombinations() async throws {
         let combinations: [(name: String, failHome: Bool, otherError: String?)] = [
             ("none", false, nil),
             ("homeOnly", true, nil),
@@ -541,7 +675,7 @@ final class HomeErrorPresentationTests: XCTestCase {
             defer { harness.cleanup() }
 
             if combo.failHome {
-                await harness.activateHome()
+                try await harness.activateHome()
                 XCTAssertNotNil(harness.homeState.homeError, "Setup failed for \(combo.name)")
             }
             if let otherError = combo.otherError {
@@ -557,7 +691,7 @@ final class HomeErrorPresentationTests: XCTestCase {
                 XCTFail("Expected initial search token for \(combo.name)")
                 continue
             }
-            await harness.searchFlow.waitForCompletion(of: initialToken)
+            try await harness.waitForSearchCompletion(of: initialToken)
             XCTAssertNotNil(harness.searchFlow.state.searchError, "Expected search error for \(combo.name)")
 
             let presentation = harness.presentation()
@@ -578,8 +712,8 @@ final class HomeErrorPresentationTests: XCTestCase {
                 XCTFail("Expected .retrySearch for \(combo.name), got \(retryAction)")
                 continue
             }
-            await harness.searchFlow.waitForCompletion(of: retryToken)
-            await harness.searchFlow.waitForRefresh()
+            try await harness.waitForSearchCompletion(of: retryToken)
+            try await harness.waitForSearchFlowRefresh()
 
             XCTAssertEqual(
                 harness.searchQueries,
@@ -596,5 +730,140 @@ final class HomeErrorPresentationTests: XCTestCase {
             XCTAssertEqual(harness.homeState.homeError, expectedHomeError)
             XCTAssertEqual(harness.homeState.otherError, expectedOtherError)
         }
+    }
+
+    // MARK: - E5: Rows present and a failed refresh through the real controller
+
+    @MainActor
+    func testE5_RowsPresentAndFailedRefresh_KeepsRowsShowsHomeBannerAndRetryClearsIt() async throws {
+        let lib = makeLibrary()
+        let initialItem = makeItem(id: "item-initial")
+        let dataSource = CountingHomeDataSource(
+            shouldFailViews: false,
+            shouldFailRows: false,
+            libraries: [lib],
+            resumeItems: [initialItem],
+            latestByParent: [lib.id: [initialItem]]
+        )
+        let harness = Harness(dataSource: dataSource)
+        defer { harness.cleanup() }
+
+        try await harness.activateHome()
+        XCTAssertEqual(harness.homeState.rows.map(\.id), ["resume", "latest-lib-1"])
+        XCTAssertEqual(harness.homeState.rows.first?.items.map(\.id), ["item-initial"])
+        XCTAssertNil(harness.homeState.homeError)
+        XCTAssertTrue(harness.presentation().presentedErrors.isEmpty)
+
+        dataSource.configure(shouldFailViews: true, shouldFailRows: true)
+        dataSource.resetCounts()
+
+        try await harness.refreshHome()
+
+        XCTAssertGreaterThan(dataSource.totalHomeCalls, 0)
+        XCTAssertEqual(dataSource.viewsCalls, 1)
+        XCTAssertEqual(
+            harness.homeState.rows.map(\.id),
+            ["resume", "latest-lib-1"],
+            "Failed refresh through real VeleHomeController must keep existing rows on screen"
+        )
+        XCTAssertEqual(harness.homeState.rows.first?.items.map(\.id), ["item-initial"])
+        let homeError = try XCTUnwrap(
+            harness.homeState.homeError,
+            "Failed refresh through real VeleHomeController must retain homeError even when rows exist"
+        )
+        XCTAssertNil(harness.homeState.otherError)
+
+        let presentation = harness.presentation()
+        XCTAssertFalse(presentation.showsFullPageHomeFailure)
+        XCTAssertEqual(presentation.banners.count, 1)
+        let homeBanner = try XCTUnwrap(presentation.banners.first)
+        XCTAssertEqual(homeBanner.kind, .home)
+        XCTAssertEqual(homeBanner.message, homeError)
+        XCTAssertEqual(homeBanner.action, .retryHome)
+
+        let refreshedItem = makeItem(id: "item-refreshed")
+        dataSource.configure(
+            shouldFailViews: false,
+            shouldFailRows: false,
+            libraries: [lib],
+            resumeItems: [refreshedItem],
+            latestByParent: [lib.id: [refreshedItem]]
+        )
+        dataSource.resetCounts()
+
+        let retryResult = harness.perform(homeBanner.action)
+        try await harness.waitForSearchFlowRefresh()
+
+        XCTAssertEqual(retryResult, .refreshHome)
+        XCTAssertGreaterThan(dataSource.totalHomeCalls, 0)
+        XCTAssertEqual(dataSource.viewsCalls, 1)
+        XCTAssertNil(harness.homeState.homeError, "Successful retry must clear homeError")
+        XCTAssertEqual(harness.homeState.rows.map(\.id), ["resume", "latest-lib-1"])
+        XCTAssertEqual(harness.homeState.rows.first?.items.map(\.id), ["item-refreshed"])
+        XCTAssertTrue(harness.presentation().presentedErrors.isEmpty)
+    }
+
+    @MainActor
+    func testE5_CachedRowsOnColdActivateAndFailedRefresh_KeepsRowsShowsHomeBannerAndRetryClearsIt() async throws {
+        let lib = makeLibrary()
+        let cachedItem = makeItem(id: "item-cached")
+        let dataSource = CountingHomeDataSource(
+            shouldFailViews: true,
+            shouldFailRows: true
+        )
+        let harness = Harness(dataSource: dataSource)
+        defer { harness.cleanup() }
+
+        let cachedRows = [
+            VeleHomeRow(id: VeleHomeLoader.resumeRowId, title: VeleHomeLoader.resumeTitle, items: [cachedItem]),
+            VeleHomeRow(
+                id: VeleHomeLoader.latestRowId(for: lib.id),
+                title: VeleHomeLoader.latestRowTitle(for: lib.name),
+                items: [cachedItem]
+            ),
+        ]
+        harness.cache.saveLibraries([lib], session: harness.session)
+        harness.cache.saveHome(cachedRows, session: harness.session)
+
+        try await harness.activateHome()
+
+        XCTAssertEqual(
+            harness.homeState.rows.map(\.id),
+            ["resume", "latest-lib-1"],
+            "Cached rows loaded on activation must stay on screen when background refresh fails"
+        )
+        XCTAssertEqual(harness.homeState.rows.first?.items.map(\.id), ["item-cached"])
+        let homeError = try XCTUnwrap(
+            harness.homeState.homeError,
+            "Failed refresh with cached rows must retain homeError"
+        )
+
+        let presentation = harness.presentation()
+        XCTAssertFalse(presentation.showsFullPageHomeFailure)
+        XCTAssertEqual(presentation.banners.count, 1)
+        let homeBanner = try XCTUnwrap(presentation.banners.first)
+        XCTAssertEqual(homeBanner.kind, .home)
+        XCTAssertEqual(homeBanner.message, homeError)
+        XCTAssertEqual(homeBanner.action, .retryHome)
+
+        let freshItem = makeItem(id: "item-fresh")
+        dataSource.configure(
+            shouldFailViews: false,
+            shouldFailRows: false,
+            libraries: [lib],
+            resumeItems: [freshItem],
+            latestByParent: [lib.id: [freshItem]]
+        )
+        dataSource.resetCounts()
+
+        let retryResult = harness.perform(homeBanner.action)
+        try await harness.waitForSearchFlowRefresh()
+
+        XCTAssertEqual(retryResult, .refreshHome)
+        XCTAssertGreaterThan(dataSource.totalHomeCalls, 0)
+        XCTAssertEqual(dataSource.viewsCalls, 1)
+        XCTAssertNil(harness.homeState.homeError)
+        XCTAssertEqual(harness.homeState.rows.first?.items.map(\.id), ["item-fresh"])
+        XCTAssertTrue(harness.presentation().presentedErrors.isEmpty)
     }
 }

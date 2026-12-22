@@ -24,18 +24,45 @@ struct HomeView: View {
         }
     }
 
+    private var errorPresentation: HomeErrorPresentation {
+        HomeErrorPresentation(
+            homeState: VeleHomeState(
+                rows: state.rows,
+                isLoading: state.isLoading,
+                homeError: state.homeError,
+                otherError: state.otherError
+            ),
+            searchState: searchCoordinator.searchState
+        )
+    }
+
+    private func performErrorAction(_ action: HomeErrorAction) {
+        action.perform(
+            retry: { hasHomeError in
+                searchCoordinator.retry(hasHomeError: hasHomeError)
+            },
+            dismissOtherError: {
+                state.setOtherError(nil)
+            }
+        )
+    }
+
     @ViewBuilder
     private var content: some View {
         let searchState = searchCoordinator.searchState
+        let presentation = errorPresentation
         if searchState.isShowingSearch {
-            searchContent(searchState)
+            searchContent(searchState, presentation: presentation)
         } else {
-            homeContent
+            homeContent(presentation)
         }
     }
 
     @ViewBuilder
-    private func searchContent(_ searchState: HomeSearchState) -> some View {
+    private func searchContent(
+        _ searchState: HomeSearchState,
+        presentation: HomeErrorPresentation
+    ) -> some View {
         if searchState.isSearching {
             VStack(spacing: 12) {
                 ProgressView()
@@ -48,17 +75,17 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .contain)
-        } else if let errorMessage = searchState.searchError {
+        } else if let failure = presentation.searchFailure {
             ContentUnavailableView {
                 Label("搜索失败", systemImage: "exclamationmark.triangle")
             } description: {
-                Text(errorMessage)
+                Text(failure.message)
             } actions: {
-                Button("重试") {
-                    searchCoordinator.retry(hasHomeError: false)
+                Button(failure.actionTitle) {
+                    performErrorAction(failure.action)
                 }
                 .buttonStyle(.borderedProminent)
-                .accessibilityLabel("重试")
+                .accessibilityLabel(failure.actionTitle)
                 Button("清除搜索") {
                     searchCoordinator.clearSearch()
                 }
@@ -91,48 +118,55 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private var homeContent: some View {
+    private func homeContent(_ presentation: HomeErrorPresentation) -> some View {
         if state.rows.isEmpty {
-            if state.isLoading {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("正在并行加载首页…")
-                        .foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                if !presentation.banners.isEmpty {
+                    errorBanners(presentation.banners)
+                        .padding(.top, 20)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("正在并行加载首页")
-            } else if let err = state.errorText {
-                ContentUnavailableView {
-                    Label("加载失败", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(err)
-                } actions: {
-                    Button("重试") {
-                        searchCoordinator.retry(hasHomeError: true)
+                if state.isLoading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在并行加载首页…")
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityLabel("重试")
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ContentUnavailableView {
-                    Label("暂无内容", systemImage: "film.stack")
-                } description: {
-                    Text("当前媒体库暂无可展示的影片。")
-                } actions: {
-                    Button("刷新") {
-                        searchCoordinator.refreshHome()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("正在并行加载首页")
+                } else if let failure = presentation.fullPageHomeFailure {
+                    ContentUnavailableView {
+                        Label("加载失败", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(failure.message)
+                    } actions: {
+                        Button(failure.actionTitle) {
+                            performErrorAction(failure.action)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityLabel(failure.actionTitle)
                     }
-                    .accessibilityLabel("刷新")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView {
+                        Label("暂无内容", systemImage: "film.stack")
+                    } description: {
+                        Text("当前媒体库暂无可展示的影片。")
+                    } actions: {
+                        Button("刷新") {
+                            searchCoordinator.refreshHome()
+                        }
+                        .accessibilityLabel("刷新")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
-                    if let err = state.errorText {
-                        homeErrorBanner(message: err)
+                    if !presentation.banners.isEmpty {
+                        errorBanners(presentation.banners)
                     }
                     ForEach(state.rows) { row in
                         HomeRowView(row: row)
@@ -143,21 +177,33 @@ struct HomeView: View {
         }
     }
 
-    private func homeErrorBanner(message: String) -> some View {
+    private func errorBanners(_ items: [HomeErrorItem]) -> some View {
+        VStack(spacing: 10) {
+            ForEach(items) { item in
+                errorBanner(for: item)
+            }
+        }
+    }
+
+    private func errorBanner(for item: HomeErrorItem) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
-                .accessibilityHidden(true)
-            Text(message)
+            Image(
+                systemName: item.kind == .other
+                    ? "exclamationmark.circle.fill"
+                    : "exclamationmark.triangle.fill"
+            )
+            .foregroundStyle(item.kind == .other ? .orange : .red)
+            .accessibilityHidden(true)
+            Text(item.message)
                 .font(.callout)
                 .foregroundStyle(.primary)
                 .lineLimit(2)
             Spacer(minLength: 8)
-            Button("重试") {
-                searchCoordinator.retry(hasHomeError: true)
+            Button(item.actionTitle) {
+                performErrorAction(item.action)
             }
             .buttonStyle(.bordered)
-            .accessibilityLabel("重试")
+            .accessibilityLabel(item.actionTitle)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

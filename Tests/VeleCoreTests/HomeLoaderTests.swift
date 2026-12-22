@@ -1414,6 +1414,680 @@ final class HomeLoaderTests: XCTestCase {
         XCTAssertTrue(state.rows.isEmpty)
         XCTAssertFalse(state.isLoading)
     }
+
+    // MARK: - E1-E6: Views Failure Error Preservation and Bounded waitUntilWaiting
+
+    func testE1_PopulatedCacheViewsFailureAfterLastRowKeepsRowsAndSetsHomeError() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1", collectionType: "movies")
+        let lib2 = makeLibrary(id: "lib-2", name: "Library 2", collectionType: "tvshows")
+        let cachedRows = [
+            VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "cached-r1")]),
+            VeleHomeRow(id: "nextup", title: "接下来", items: [makeItem(id: "cached-n1", type: "Episode")]),
+            VeleHomeRow(id: "latest-lib-1", title: "最新 · Library 1", items: [makeItem(id: "cached-l1")]),
+            VeleHomeRow(id: "latest-lib-2", title: "最新 · Library 2", items: [makeItem(id: "cached-l2")]),
+        ]
+        cache.saveLibraries([lib1, lib2], session: session)
+        cache.saveHome(cachedRows, session: session)
+
+        let networkFailure = NSError(
+            domain: "HomeLoaderTests",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "synthetic views offline"]
+        )
+        let viewsGate = AsyncGate<[VeleItem]>()
+        let resumeGate = AsyncGate<[VeleItem]>()
+        let nextUpGate = AsyncGate<[VeleItem]>()
+        let latest1Gate = AsyncGate<[VeleItem]>()
+        let latest2Gate = AsyncGate<[VeleItem]>()
+        defer {
+            Task {
+                await viewsGate.releaseIfNeeded(.failure(networkFailure))
+                await resumeGate.releaseIfNeeded(.failure(networkFailure))
+                await nextUpGate.releaseIfNeeded(.failure(networkFailure))
+                await latest1Gate.releaseIfNeeded(.failure(networkFailure))
+                await latest2Gate.releaseIfNeeded(.failure(networkFailure))
+            }
+        }
+
+        let stub = StubHomeDataSource(
+            views: { try await viewsGate.wait() },
+            resume: { _ in try await resumeGate.wait() },
+            nextUp: { _ in try await nextUpGate.wait() },
+            latest: { parentId, _ in
+                switch parentId {
+                case "lib-1": return try await latest1Gate.wait()
+                case "lib-2": return try await latest2Gate.wait()
+                default: return []
+                }
+            }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        let collector = SnapshotCollector(stream: controller.snapshots())
+        defer { collector.stop() }
+
+        var state = VeleHomeState()
+        var stateWithOther = VeleHomeState()
+        stateWithOther.setOtherError("无法构造播放地址")
+
+        let initial = controller.activate(session: session, source: stub)
+        state.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+        stateWithOther.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+        XCTAssertTrue(initial.fromCache)
+        XCTAssertEqual(initial.rows.map(\.id), ["resume", "nextup", "latest-lib-1", "latest-lib-2"])
+
+        try await viewsGate.waitUntilWaiting()
+        try await resumeGate.waitUntilWaiting()
+        try await nextUpGate.waitUntilWaiting()
+        try await latest1Gate.waitUntilWaiting()
+        try await latest2Gate.waitUntilWaiting()
+
+        // Finish all row requests BEFORE views fails.
+        await resumeGate.release(.failure(networkFailure))
+        await nextUpGate.release(.failure(networkFailure))
+        await latest1Gate.release(.failure(networkFailure))
+        await latest2Gate.release(.failure(networkFailure))
+
+        // Wait deterministically for initial cached snapshot + all 4 row-finished snapshots.
+        _ = try await collector.waitForDeliveryCount(generation: initial.generation, targetCount: 5)
+        XCTAssertTrue(controller.currentSnapshot().isLoading)
+        XCTAssertNil(controller.currentSnapshot().errorMessage)
+
+        // Now deliver the views failure after the last row has finished.
+        await viewsGate.release(.failure(networkFailure))
+        await controller.waitForCurrentRefresh()
+
+        let delivered = try await collector.waitForDeliveryCount(generation: initial.generation, targetCount: 6)
+        let terminal = try XCTUnwrap(delivered.last(where: { $0.generation == initial.generation }))
+        let current = controller.currentSnapshot()
+        let expectedError = "连接失败：\(networkFailure.localizedDescription)"
+
+        XCTAssertFalse(terminal.isLoading)
+        XCTAssertEqual(terminal.rows.map(\.id), ["resume", "nextup", "latest-lib-1", "latest-lib-2"])
+        XCTAssertEqual(terminal.rows.flatMap { $0.items.map(\.id) }, ["cached-r1", "cached-n1", "cached-l1", "cached-l2"])
+        XCTAssertEqual(terminal.errorMessage, expectedError)
+
+        XCTAssertFalse(current.isLoading)
+        XCTAssertEqual(current.rows.map(\.id), ["resume", "nextup", "latest-lib-1", "latest-lib-2"])
+        XCTAssertEqual(current.errorMessage, expectedError)
+
+        state.applySnapshot(terminal, isCurrentGeneration: controller.isCurrentGeneration(terminal.generation))
+        stateWithOther.applySnapshot(terminal, isCurrentGeneration: controller.isCurrentGeneration(terminal.generation))
+        XCTAssertEqual(state.homeError, expectedError)
+        XCTAssertNil(state.otherError)
+        XCTAssertEqual(state.errorText, expectedError)
+        XCTAssertEqual(state.rows.map(\.id), ["resume", "nextup", "latest-lib-1", "latest-lib-2"])
+        XCTAssertEqual(stateWithOther.homeError, expectedError)
+        XCTAssertEqual(stateWithOther.otherError, "无法构造播放地址")
+        XCTAssertEqual(stateWithOther.errorText, "无法构造播放地址")
+    }
+
+    func testE2_PopulatedCacheLastRowAfterViewsFailureKeepsRowsAndSetsHomeError() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1", collectionType: "movies")
+        let lib2 = makeLibrary(id: "lib-2", name: "Library 2", collectionType: "tvshows")
+        let cachedRows = [
+            VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "cached-r1")]),
+            VeleHomeRow(id: "nextup", title: "接下来", items: [makeItem(id: "cached-n1", type: "Episode")]),
+            VeleHomeRow(id: "latest-lib-1", title: "最新 · Library 1", items: [makeItem(id: "cached-l1")]),
+            VeleHomeRow(id: "latest-lib-2", title: "最新 · Library 2", items: [makeItem(id: "cached-l2")]),
+        ]
+        cache.saveLibraries([lib1, lib2], session: session)
+        cache.saveHome(cachedRows, session: session)
+
+        let networkFailure = NSError(
+            domain: "HomeLoaderTests",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "synthetic views offline first"]
+        )
+        let viewsGate = AsyncGate<[VeleItem]>()
+        let resumeGate = AsyncGate<[VeleItem]>()
+        let nextUpGate = AsyncGate<[VeleItem]>()
+        let latest1Gate = AsyncGate<[VeleItem]>()
+        let latest2Gate = AsyncGate<[VeleItem]>()
+        let viewsExited = CountdownLatch(target: 1)
+        defer {
+            Task {
+                await viewsGate.releaseIfNeeded(.failure(networkFailure))
+                await resumeGate.releaseIfNeeded(.failure(networkFailure))
+                await nextUpGate.releaseIfNeeded(.failure(networkFailure))
+                await latest1Gate.releaseIfNeeded(.failure(networkFailure))
+                await latest2Gate.releaseIfNeeded(.failure(networkFailure))
+            }
+        }
+
+        let stub = StubHomeDataSource(
+            views: {
+                defer { Task { await viewsExited.countDown() } }
+                return try await viewsGate.wait()
+            },
+            resume: { _ in try await resumeGate.wait() },
+            nextUp: { _ in try await nextUpGate.wait() },
+            latest: { parentId, _ in
+                switch parentId {
+                case "lib-1": return try await latest1Gate.wait()
+                case "lib-2": return try await latest2Gate.wait()
+                default: return []
+                }
+            }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        let collector = SnapshotCollector(stream: controller.snapshots())
+        defer { collector.stop() }
+
+        var state = VeleHomeState()
+        var stateWithOther = VeleHomeState()
+        stateWithOther.setOtherError("无法构造播放地址")
+
+        let initial = controller.activate(session: session, source: stub)
+        state.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+        stateWithOther.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+
+        try await viewsGate.waitUntilWaiting()
+        try await resumeGate.waitUntilWaiting()
+        try await nextUpGate.waitUntilWaiting()
+        try await latest1Gate.waitUntilWaiting()
+        try await latest2Gate.waitUntilWaiting()
+
+        // Fail views FIRST while all 4 row requests are still stalled.
+        await viewsGate.release(.failure(networkFailure))
+        try await viewsExited.wait()
+
+        // Release 3 rows sequentially while keeping the last row (latest-lib-2) held.
+        await resumeGate.release(.failure(networkFailure))
+        _ = try await collector.waitForDeliveryCount(generation: initial.generation, targetCount: 2)
+        await nextUpGate.release(.failure(networkFailure))
+        _ = try await collector.waitForDeliveryCount(generation: initial.generation, targetCount: 3)
+        await latest1Gate.release(.failure(networkFailure))
+        _ = try await collector.waitForDeliveryCount(generation: initial.generation, targetCount: 4)
+
+        let lastRowStillWaiting = await latest2Gate.isWaiting()
+        XCTAssertTrue(lastRowStillWaiting, "Last row must still be in flight after views failed")
+        XCTAssertTrue(controller.currentSnapshot().isLoading)
+
+        // Now complete the last row after the views failure.
+        await latest2Gate.release(.failure(networkFailure))
+        await controller.waitForCurrentRefresh()
+
+        let delivered = try await collector.waitForDeliveryCount(generation: initial.generation, targetCount: 5)
+        let terminal = try XCTUnwrap(delivered.last(where: { $0.generation == initial.generation }))
+        let current = controller.currentSnapshot()
+        let expectedError = "连接失败：\(networkFailure.localizedDescription)"
+
+        XCTAssertFalse(terminal.isLoading)
+        XCTAssertEqual(terminal.rows.map(\.id), ["resume", "nextup", "latest-lib-1", "latest-lib-2"])
+        XCTAssertEqual(terminal.rows.flatMap { $0.items.map(\.id) }, ["cached-r1", "cached-n1", "cached-l1", "cached-l2"])
+        XCTAssertEqual(terminal.errorMessage, expectedError)
+
+        XCTAssertFalse(current.isLoading)
+        XCTAssertEqual(current.rows.map(\.id), ["resume", "nextup", "latest-lib-1", "latest-lib-2"])
+        XCTAssertEqual(current.errorMessage, expectedError)
+
+        state.applySnapshot(terminal, isCurrentGeneration: controller.isCurrentGeneration(terminal.generation))
+        stateWithOther.applySnapshot(terminal, isCurrentGeneration: controller.isCurrentGeneration(terminal.generation))
+        XCTAssertEqual(state.homeError, expectedError)
+        XCTAssertNil(state.otherError)
+        XCTAssertEqual(state.errorText, expectedError)
+        XCTAssertEqual(stateWithOther.homeError, expectedError)
+        XCTAssertEqual(stateWithOther.otherError, "无法构造播放地址")
+    }
+
+    func testE3_RetryAfterCachedViewsFailureIssuesNewRequestsClearsHomeErrorAndShowsFreshRows() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1", collectionType: "movies")
+        let lib2 = makeLibrary(id: "lib-2", name: "Library 2", collectionType: "tvshows")
+        let cachedRows = [
+            VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "cached-r1")]),
+            VeleHomeRow(id: "latest-lib-1", title: "最新 · Library 1", items: [makeItem(id: "cached-l1")]),
+            VeleHomeRow(id: "latest-lib-2", title: "最新 · Library 2", items: [makeItem(id: "cached-l2")]),
+        ]
+        cache.saveLibraries([lib1, lib2], session: session)
+        cache.saveHome(cachedRows, session: session)
+
+        let networkFailure = NSError(
+            domain: "HomeLoaderTests",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "synthetic offline before retry"]
+        )
+        let viewsGate = AsyncGate<[VeleItem]>()
+        let resumeGate = AsyncGate<[VeleItem]>()
+        let nextUpGate = AsyncGate<[VeleItem]>()
+        let latest1Gate = AsyncGate<[VeleItem]>()
+        let latest2Gate = AsyncGate<[VeleItem]>()
+        defer {
+            Task {
+                await viewsGate.releaseIfNeeded(.failure(networkFailure))
+                await resumeGate.releaseIfNeeded(.failure(networkFailure))
+                await nextUpGate.releaseIfNeeded(.failure(networkFailure))
+                await latest1Gate.releaseIfNeeded(.failure(networkFailure))
+                await latest2Gate.releaseIfNeeded(.failure(networkFailure))
+            }
+        }
+
+        let failingStub = StubHomeDataSource(
+            views: { try await viewsGate.wait() },
+            resume: { _ in try await resumeGate.wait() },
+            nextUp: { _ in try await nextUpGate.wait() },
+            latest: { parentId, _ in
+                switch parentId {
+                case "lib-1": return try await latest1Gate.wait()
+                case "lib-2": return try await latest2Gate.wait()
+                default: return []
+                }
+            }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        let collector = SnapshotCollector(stream: controller.snapshots())
+        defer { collector.stop() }
+
+        var state = VeleHomeState()
+        var stateWithOther = VeleHomeState()
+        stateWithOther.setOtherError("无法构造播放地址")
+
+        let initial = controller.activate(session: session, source: failingStub)
+        state.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+        stateWithOther.applySnapshot(initial, isCurrentGeneration: controller.isCurrentGeneration(initial.generation))
+
+        try await viewsGate.waitUntilWaiting()
+        try await resumeGate.waitUntilWaiting()
+        try await nextUpGate.waitUntilWaiting()
+        try await latest1Gate.waitUntilWaiting()
+        try await latest2Gate.waitUntilWaiting()
+
+        // Reach E1 state: rows finish, then views fails.
+        await resumeGate.release(.failure(networkFailure))
+        await nextUpGate.release(.failure(networkFailure))
+        await latest1Gate.release(.failure(networkFailure))
+        await latest2Gate.release(.failure(networkFailure))
+        _ = try await collector.waitForDeliveryCount(generation: initial.generation, targetCount: 5)
+
+        await viewsGate.release(.failure(networkFailure))
+        await controller.waitForCurrentRefresh()
+
+        let failedSnap = controller.currentSnapshot()
+        state.applySnapshot(failedSnap, isCurrentGeneration: controller.isCurrentGeneration(failedSnap.generation))
+        stateWithOther.applySnapshot(failedSnap, isCurrentGeneration: controller.isCurrentGeneration(failedSnap.generation))
+
+        let expectedError = "连接失败：\(networkFailure.localizedDescription)"
+        XCTAssertFalse(state.isLoading)
+        XCTAssertEqual(state.homeError, expectedError)
+        XCTAssertEqual(state.errorText, expectedError)
+        XCTAssertEqual(state.rows.map(\.id), ["resume", "latest-lib-1", "latest-lib-2"])
+        XCTAssertEqual(stateWithOther.homeError, expectedError)
+        XCTAssertEqual(stateWithOther.otherError, "无法构造播放地址")
+
+        // Now retry from the failed state and verify new requests are issued and succeed.
+        let retryCounts = FetchCounter()
+        let retryStub = StubHomeDataSource(
+            views: {
+                await retryCounts.increment("views")
+                return [lib1, lib2]
+            },
+            resume: { _ in
+                await retryCounts.increment("resume")
+                return [self.makeItem(id: "fresh-r1")]
+            },
+            nextUp: { _ in
+                await retryCounts.increment("nextup")
+                return [self.makeItem(id: "fresh-n1", type: "Episode")]
+            },
+            latest: { parentId, _ in
+                await retryCounts.increment("latest-\(parentId)")
+                return [self.makeItem(id: "fresh-\(parentId)")]
+            }
+        )
+
+        let retryStart = controller.refresh(session: session, source: retryStub)
+        state.applySnapshot(retryStart, isCurrentGeneration: controller.isCurrentGeneration(retryStart.generation))
+        stateWithOther.applySnapshot(retryStart, isCurrentGeneration: controller.isCurrentGeneration(retryStart.generation))
+        XCTAssertTrue(state.isLoading)
+        XCTAssertNil(state.homeError)
+        XCTAssertNil(state.errorText)
+        XCTAssertNil(stateWithOther.homeError)
+        XCTAssertEqual(stateWithOther.otherError, "无法构造播放地址")
+
+        await controller.waitForCurrentRefresh()
+        let retryEnd = controller.currentSnapshot()
+        state.applySnapshot(retryEnd, isCurrentGeneration: controller.isCurrentGeneration(retryEnd.generation))
+        stateWithOther.applySnapshot(retryEnd, isCurrentGeneration: controller.isCurrentGeneration(retryEnd.generation))
+
+        let viewsCount = await retryCounts.count(for: "views")
+        let resumeCount = await retryCounts.count(for: "resume")
+        let nextUpCount = await retryCounts.count(for: "nextup")
+        let latest1Count = await retryCounts.count(for: "latest-lib-1")
+        let latest2Count = await retryCounts.count(for: "latest-lib-2")
+        XCTAssertEqual(viewsCount, 1)
+        XCTAssertEqual(resumeCount, 1)
+        XCTAssertEqual(nextUpCount, 1)
+        XCTAssertEqual(latest1Count, 1)
+        XCTAssertEqual(latest2Count, 1)
+
+        XCTAssertFalse(state.isLoading)
+        XCTAssertNil(state.homeError)
+        XCTAssertNil(state.errorText)
+        XCTAssertNil(stateWithOther.homeError)
+        XCTAssertEqual(stateWithOther.otherError, "无法构造播放地址")
+        XCTAssertEqual(state.rows.map(\.id), ["resume", "nextup", "latest-lib-1", "latest-lib-2"])
+        XCTAssertEqual(state.rows.flatMap { $0.items.map(\.id) }, ["fresh-r1", "fresh-n1", "fresh-lib-1", "fresh-lib-2"])
+    }
+
+    func testE4_StaleGenerationOrOldSessionViewsFailureWritesNoError() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sessionA = makeSession(serverId: "srv-a", userId: "user-a", serverURL: "https://a.example.invalid")
+        let sessionB = makeSession(serverId: "srv-b", userId: "user-b", serverURL: "https://b.example.invalid")
+        let libA = makeLibrary(id: "lib-a", name: "Library A")
+        let libB = makeLibrary(id: "lib-b", name: "Library B")
+
+        cache.saveLibraries([libA], session: sessionA)
+        cache.saveHome([VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "cached-a")])], session: sessionA)
+
+        let staleFailure = NSError(
+            domain: "HomeLoaderTests",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "stale views failure"]
+        )
+
+        // Part 1: Superseded generation within the same session.
+        let gen1Views = AsyncGate<[VeleItem]>()
+        let gen1Resume = AsyncGate<[VeleItem]>()
+        let gen1NextUp = AsyncGate<[VeleItem]>()
+        let gen1Latest = AsyncGate<[VeleItem]>()
+        let gen1Done = CountdownLatch(target: 4)
+        defer {
+            Task {
+                await gen1Views.releaseIfNeeded(.failure(staleFailure))
+                await gen1Resume.releaseIfNeeded(.failure(staleFailure))
+                await gen1NextUp.releaseIfNeeded(.failure(staleFailure))
+                await gen1Latest.releaseIfNeeded(.failure(staleFailure))
+            }
+        }
+
+        let gen1Stub = StubHomeDataSource(
+            views: {
+                defer { Task { await gen1Done.countDown() } }
+                return try await gen1Views.wait()
+            },
+            resume: { _ in
+                defer { Task { await gen1Done.countDown() } }
+                return try await gen1Resume.wait()
+            },
+            nextUp: { _ in
+                defer { Task { await gen1Done.countDown() } }
+                return try await gen1NextUp.wait()
+            },
+            latest: { _, _ in
+                defer { Task { await gen1Done.countDown() } }
+                return try await gen1Latest.wait()
+            }
+        )
+
+        let gen2Stub = StubHomeDataSource(
+            views: { [libA] },
+            resume: { _ in [self.makeItem(id: "gen2-r1")] },
+            nextUp: { _ in [] },
+            latest: { _, _ in [self.makeItem(id: "gen2-l1")] }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        let collector = SnapshotCollector(stream: controller.snapshots())
+        defer { collector.stop() }
+
+        _ = controller.activate(session: sessionA, source: gen1Stub)
+        try await gen1Views.waitUntilWaiting()
+        try await gen1Resume.waitUntilWaiting()
+        try await gen1NextUp.waitUntilWaiting()
+        try await gen1Latest.waitUntilWaiting()
+
+        // Supersede generation 1 with generation 2.
+        let gen2Start = controller.refresh(session: sessionA, source: gen2Stub, force: true)
+        let gen2 = gen2Start.generation
+        await controller.waitForCurrentRefresh()
+
+        // Now complete all superseded gen 1 requests with failures.
+        await gen1Resume.release(.failure(staleFailure))
+        await gen1NextUp.release(.failure(staleFailure))
+        await gen1Latest.release(.failure(staleFailure))
+        await gen1Views.release(.failure(staleFailure))
+        try await gen1Done.wait()
+        await Task.yield()
+
+        let gen2Snapshots = await collector.allSnapshots().filter { $0.generation >= gen2 }
+        XCTAssertFalse(gen2Snapshots.isEmpty)
+        for snap in gen2Snapshots {
+            XCTAssertNil(snap.errorMessage, "Superseded generation failure must not write error into current state")
+        }
+        let afterGen2 = controller.currentSnapshot()
+        XCTAssertNil(afterGen2.errorMessage)
+        XCTAssertEqual(afterGen2.rows.flatMap { $0.items.map(\.id) }, ["gen2-r1", "gen2-l1"])
+
+        // Part 2: Old session views failure after account switch.
+        let oldSessionViews = AsyncGate<[VeleItem]>()
+        let oldSessionResume = AsyncGate<[VeleItem]>()
+        let oldSessionNextUp = AsyncGate<[VeleItem]>()
+        let oldSessionLatest = AsyncGate<[VeleItem]>()
+        let oldSessionDone = CountdownLatch(target: 4)
+        defer {
+            Task {
+                await oldSessionViews.releaseIfNeeded(.failure(staleFailure))
+                await oldSessionResume.releaseIfNeeded(.failure(staleFailure))
+                await oldSessionNextUp.releaseIfNeeded(.failure(staleFailure))
+                await oldSessionLatest.releaseIfNeeded(.failure(staleFailure))
+            }
+        }
+
+        let oldSessionStub = StubHomeDataSource(
+            views: {
+                defer { Task { await oldSessionDone.countDown() } }
+                return try await oldSessionViews.wait()
+            },
+            resume: { _ in
+                defer { Task { await oldSessionDone.countDown() } }
+                return try await oldSessionResume.wait()
+            },
+            nextUp: { _ in
+                defer { Task { await oldSessionDone.countDown() } }
+                return try await oldSessionNextUp.wait()
+            },
+            latest: { _, _ in
+                defer { Task { await oldSessionDone.countDown() } }
+                return try await oldSessionLatest.wait()
+            }
+        )
+        let sessionBStub = StubHomeDataSource(
+            views: { [libB] },
+            resume: { _ in [self.makeItem(id: "b-r1")] },
+            nextUp: { _ in [] },
+            latest: { _, _ in [self.makeItem(id: "b-l1")] }
+        )
+
+        _ = controller.refresh(session: sessionA, source: oldSessionStub, force: true)
+        try await oldSessionViews.waitUntilWaiting()
+        try await oldSessionResume.waitUntilWaiting()
+        try await oldSessionNextUp.waitUntilWaiting()
+        try await oldSessionLatest.waitUntilWaiting()
+
+        // Switch to session B while session A is in flight.
+        let genBStart = controller.activate(session: sessionB, source: sessionBStub)
+        let genB = genBStart.generation
+        await controller.waitForCurrentRefresh()
+
+        // Fail old session A requests after session B is active.
+        await oldSessionResume.release(.failure(staleFailure))
+        await oldSessionNextUp.release(.failure(staleFailure))
+        await oldSessionLatest.release(.failure(staleFailure))
+        await oldSessionViews.release(.failure(staleFailure))
+        try await oldSessionDone.wait()
+        await Task.yield()
+
+        let genBSnapshots = await collector.allSnapshots().filter { $0.generation >= genB }
+        XCTAssertFalse(genBSnapshots.isEmpty)
+        for snap in genBSnapshots {
+            XCTAssertEqual(snap.session, sessionB)
+            XCTAssertNil(snap.errorMessage, "Old session views failure must not write error into active session")
+        }
+        let afterSwitch = controller.currentSnapshot()
+        XCTAssertEqual(afterSwitch.session, sessionB)
+        XCTAssertNil(afterSwitch.errorMessage)
+        XCTAssertEqual(afterSwitch.rows.flatMap { $0.items.map(\.id) }, ["b-r1", "b-l1"])
+
+        // Part 3: Old session views failure after logout.
+        let preLogoutViews = AsyncGate<[VeleItem]>()
+        let preLogoutDone = CountdownLatch(target: 1)
+        defer {
+            Task { await preLogoutViews.releaseIfNeeded(.failure(staleFailure)) }
+        }
+        let preLogoutStub = StubHomeDataSource(
+            views: {
+                defer { Task { await preLogoutDone.countDown() } }
+                return try await preLogoutViews.wait()
+            },
+            resume: { _ in [] },
+            nextUp: { _ in [] },
+            latest: { _, _ in [] }
+        )
+        _ = controller.refresh(session: sessionB, source: preLogoutStub, force: true)
+        try await preLogoutViews.waitUntilWaiting()
+
+        let loggedOut = controller.logout(clearCache: true)
+        await preLogoutViews.release(.failure(staleFailure))
+        try await preLogoutDone.wait()
+        await Task.yield()
+
+        let postLogoutSnapshots = await collector.allSnapshots().filter { $0.generation >= loggedOut.generation }
+        XCTAssertFalse(postLogoutSnapshots.isEmpty)
+        for snap in postLogoutSnapshots {
+            XCTAssertNil(snap.session)
+            XCTAssertNil(snap.errorMessage, "Post-logout views failure must not write error")
+        }
+        XCTAssertNil(controller.currentSnapshot().errorMessage)
+    }
+
+    func testE5_ControlsColdViewsFailureAndNormalRefresh() async throws {
+        let (cache, root) = makeTempCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = makeSession()
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1")
+        let networkFailure = NSError(
+            domain: "HomeLoaderTests",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "synthetic cold failure"]
+        )
+
+        // Control 1: No cache and views failure -> error as today.
+        let failingStub = StubHomeDataSource(
+            views: { throw networkFailure },
+            resume: { _ in throw networkFailure },
+            nextUp: { _ in throw networkFailure },
+            latest: { _, _ in throw networkFailure }
+        )
+
+        let controller = VeleHomeController(cache: cache)
+        _ = controller.activate(session: session, source: failingStub)
+        await controller.waitForCurrentRefresh()
+        let coldFail = controller.currentSnapshot()
+        XCTAssertFalse(coldFail.isLoading)
+        XCTAssertTrue(coldFail.rows.isEmpty)
+        XCTAssertEqual(coldFail.errorMessage, "连接失败：\(networkFailure.localizedDescription)")
+
+        // Control 2: Normal refresh -> no error and fresh rows shown.
+        let succeedingStub = StubHomeDataSource(
+            views: { [lib1] },
+            resume: { _ in [self.makeItem(id: "r1")] },
+            nextUp: { _ in [self.makeItem(id: "n1", type: "Episode")] },
+            latest: { _, _ in [self.makeItem(id: "l1")] }
+        )
+
+        _ = controller.refresh(session: session, source: succeedingStub)
+        await controller.waitForCurrentRefresh()
+        let normalRefresh = controller.currentSnapshot()
+        XCTAssertFalse(normalRefresh.isLoading)
+        XCTAssertNil(normalRefresh.errorMessage)
+        XCTAssertEqual(normalRefresh.rows.map(\.id), ["resume", "nextup", "latest-lib-1"])
+        XCTAssertEqual(normalRefresh.rows.flatMap { $0.items.map(\.id) }, ["r1", "n1", "l1"])
+    }
+
+    func testE6_WaitUntilWaitingTimeoutSuccessAndCancellation() async throws {
+        // 1. Request that never arrives: short timeout throws its timeout error within 5 seconds.
+        do {
+            let gate = AsyncGate<[VeleItem]>()
+            let start = ProcessInfo.processInfo.systemUptime
+            do {
+                try await gate.waitUntilWaiting(timeoutNanoseconds: 50_000_000)
+                XCTFail("Expected waitUntilWaiting to throw timeout error when no waiter arrives")
+            } catch let error as NSError {
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                XCTAssertEqual(error.domain, "HomeLoaderTests")
+                XCTAssertEqual(error.code, 1)
+                XCTAssertTrue(error.localizedDescription.contains("Timed out"))
+                XCTAssertLessThan(elapsed, 5.0, "waitUntilWaiting timeout must complete well within 5 seconds")
+            }
+            let remainingObservers = await gate.pendingObserverCount()
+            XCTAssertEqual(remainingObservers, 0, "Timed-out observer must be removed")
+        }
+
+        // 2. Waiter arriving in time still succeeds cleanly.
+        do {
+            let gate = AsyncGate<Int>()
+            let waitStarted = CountdownLatch(target: 1)
+            let waitTask = Task {
+                try await gate.waitUntilWaiting(timeoutNanoseconds: 5_000_000_000) {
+                    Task { await waitStarted.countDown() }
+                }
+            }
+            try await waitStarted.wait()
+
+            let waiterTask = Task { try await gate.wait() }
+            try await waitTask.value
+
+            let isWaiting = await gate.isWaiting()
+            XCTAssertTrue(isWaiting)
+            let remainingObservers = await gate.pendingObserverCount()
+            XCTAssertEqual(remainingObservers, 0)
+
+            await gate.release(.success(42))
+            let value = try await waiterTask.value
+            XCTAssertEqual(value, 42)
+        }
+
+        // 3. Cancelling the waiting task ends the wait promptly without hanging.
+        do {
+            let gate = AsyncGate<[VeleItem]>()
+            let waitStarted = CountdownLatch(target: 1)
+            let start = ProcessInfo.processInfo.systemUptime
+            let waitTask = Task {
+                try await gate.waitUntilWaiting(timeoutNanoseconds: 60_000_000_000) {
+                    Task { await waitStarted.countDown() }
+                }
+            }
+            try await waitStarted.wait()
+            waitTask.cancel()
+
+            do {
+                try await waitTask.value
+                XCTFail("Expected cancelled waitUntilWaiting task to throw CancellationError")
+            } catch is CancellationError {
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                XCTAssertLessThan(elapsed, 5.0, "Cancelling waitUntilWaiting must end promptly")
+            }
+            let remainingObservers = await gate.pendingObserverCount()
+            XCTAssertEqual(remainingObservers, 0, "Cancelled observer must be removed")
+        }
+    }
 }
 
 // MARK: - Deterministic Async Test Helpers
@@ -1421,7 +2095,7 @@ final class HomeLoaderTests: XCTestCase {
 private actor AsyncGate<Value: Sendable> {
     private var result: Result<Value, Error>?
     private var waiters: [CheckedContinuation<Value, Error>] = []
-    private var waitingObservers: [CheckedContinuation<Void, Never>] = []
+    private var waitingObservers: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var hasWaiter = false
 
     func wait() async throws -> Value {
@@ -1431,7 +2105,7 @@ private actor AsyncGate<Value: Sendable> {
         hasWaiter = true
         let observers = waitingObservers
         waitingObservers.removeAll()
-        for obs in observers { obs.resume() }
+        for obs in observers.values { obs.resume() }
         return try await withCheckedThrowingContinuation { cont in
             if let result {
                 cont.resume(with: result)
@@ -1445,31 +2119,68 @@ private actor AsyncGate<Value: Sendable> {
         !waiters.isEmpty
     }
 
-    func waitUntilWaiting(timeoutNanoseconds: UInt64 = 5_000_000_000) async throws {
+    func pendingObserverCount() -> Int {
+        waitingObservers.count
+    }
+
+    func waitUntilWaiting(
+        timeoutNanoseconds: UInt64 = 5_000_000_000,
+        onWaitStarted: (@Sendable () -> Void)? = nil
+    ) async throws {
         if hasWaiter { return }
+        try Task.checkCancellation()
+        let observerId = UUID()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
-                await self.awaitWaiter()
+                try await self.awaitWaiter(id: observerId, onWaitStarted: onWaitStarted)
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: timeoutNanoseconds)
-                throw NSError(domain: "HomeLoaderTests", code: 1, userInfo: [
+                let error = NSError(domain: "HomeLoaderTests", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "Timed out waiting for stub request to start"
                 ])
+                await self.failWaitingObserver(id: observerId, error: error)
+                throw error
             }
             _ = try await group.next()
             group.cancelAll()
         }
     }
 
-    private func awaitWaiter() async {
+    private func awaitWaiter(
+        id: UUID,
+        onWaitStarted: (@Sendable () -> Void)?
+    ) async throws {
+        try await withTaskCancellationHandler {
+            try await self.registerWaitingObserver(id: id, onWaitStarted: onWaitStarted)
+        } onCancel: {
+            Task {
+                await self.failWaitingObserver(id: id, error: CancellationError())
+            }
+        }
+    }
+
+    private func registerWaitingObserver(
+        id: UUID,
+        onWaitStarted: (@Sendable () -> Void)?
+    ) async throws {
         if hasWaiter { return }
-        await withCheckedContinuation { cont in
+        try Task.checkCancellation()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             if hasWaiter {
                 cont.resume()
+            } else if Task.isCancelled {
+                cont.resume(throwing: CancellationError())
             } else {
-                waitingObservers.append(cont)
+                waitingObservers[id] = cont
+                onWaitStarted?()
             }
+        }
+    }
+
+    private func failWaitingObserver(id: UUID, error: Error) {
+        if let cont = waitingObservers.removeValue(forKey: id) {
+            cont.resume(throwing: error)
         }
     }
 

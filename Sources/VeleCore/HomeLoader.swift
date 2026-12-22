@@ -715,7 +715,7 @@ public final class VeleHomeController: @unchecked Sendable {
                         let ordered = buildOrderedRows()
                         let finished = viewsDone && inFlightRowKeys.isEmpty && pendingQueue.isEmpty
                         if finished {
-                            let errText = ordered.isEmpty ? "连接失败：\(error.localizedDescription)" : nil
+                            let errText = "连接失败：\(error.localizedDescription)"
                             if !commitState(
                                 orderedRows: ordered,
                                 saveLibraries: false,
@@ -761,7 +761,7 @@ public final class VeleHomeController: @unchecked Sendable {
 
                     let ordered = buildOrderedRows()
                     let finished = viewsDone && inFlightRowKeys.isEmpty && pendingQueue.isEmpty
-                    let errText: String? = (finished && ordered.isEmpty)
+                    let errText: String? = finished
                         ? viewsError.map { "连接失败：\($0.localizedDescription)" }
                         : nil
                     if !commitState(

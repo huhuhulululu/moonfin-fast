@@ -3,6 +3,21 @@ import XCTest
 @testable import VeleCore
 
 final class ImageRequestCoordinatorTests: XCTestCase {
+    private static let defaultWaitTimeout: TimeInterval = 2.0
+
+    private struct WaitTimeoutError: Error, CustomStringConvertible, LocalizedError {
+        let what: String
+        let timeoutSeconds: TimeInterval
+
+        var description: String {
+            "Timed out after \(String(format: "%.2f", timeoutSeconds))s waiting for \(what)"
+        }
+
+        var errorDescription: String? {
+            description
+        }
+    }
+
     private enum StubError: Error, Equatable {
         case transient(Int)
         case forcedAfterCancel
@@ -26,22 +41,105 @@ final class ImageRequestCoordinatorTests: XCTestCase {
     }
 
     private final class AsyncGate<Output: Sendable>: @unchecked Sendable {
+        private final class Waiter {
+            var continuation: CheckedContinuation<Output, Error>?
+            var earlyFailure: Error?
+            var timeoutTask: Task<Void, Never>?
+        }
+
         private let lock = NSLock()
         private var result: Result<Output, Error>?
-        private var waiters: [CheckedContinuation<Output, Error>] = []
+        private var waiters: [UInt64: Waiter] = [:]
+        private var nextID: UInt64 = 1
 
         func wait() async throws -> Output {
-            try await withCheckedThrowingContinuation { continuation in
-                let resolved: Result<Output, Error>? = lock.withLock {
+            let id: UInt64 = lock.withLock {
+                let current = nextID
+                nextID += 1
+                waiters[current] = Waiter()
+                return current
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                let immediate: Result<Output, Error>? = lock.withLock {
                     if let result {
+                        waiters.removeValue(forKey: id)
                         return result
                     }
-                    waiters.append(continuation)
+                    guard let waiter = waiters[id] else {
+                        return nil
+                    }
+                    waiter.continuation = continuation
                     return nil
                 }
-                if let resolved {
-                    continuation.resume(with: resolved)
+                if let immediate {
+                    continuation.resume(with: immediate)
                 }
+            }
+        }
+
+        func wait(
+            timeout: TimeInterval,
+            waitingFor description: String,
+            onSuspended: (@Sendable () -> Void)? = nil
+        ) async throws -> Output {
+            try Task.checkCancellation()
+            let id: UInt64 = lock.withLock {
+                let current = nextID
+                nextID += 1
+                waiters[current] = Waiter()
+                return current
+            }
+
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let (immediate, shouldStartTimer): (Result<Output, Error>?, Bool) = lock.withLock {
+                        if let result {
+                            waiters.removeValue(forKey: id)
+                            return (result, false)
+                        }
+                        guard let waiter = waiters[id] else {
+                            return (.failure(CancellationError()), false)
+                        }
+                        if let earlyFailure = waiter.earlyFailure {
+                            waiters.removeValue(forKey: id)
+                            return (.failure(earlyFailure), false)
+                        }
+                        waiter.continuation = continuation
+                        return (nil, true)
+                    }
+                    if let immediate {
+                        continuation.resume(with: immediate)
+                        return
+                    }
+                    if shouldStartTimer {
+                        let nanos = UInt64(max(0, timeout) * 1_000_000_000)
+                        let timeoutTask = Task.detached { [weak self] in
+                            do {
+                                try await Task.sleep(nanoseconds: nanos)
+                            } catch {
+                                return
+                            }
+                            self?.failWaiter(
+                                id: id,
+                                error: WaitTimeoutError(what: description, timeoutSeconds: timeout)
+                            )
+                        }
+                        let shouldCancelTimer: Bool = lock.withLock {
+                            guard let waiter = waiters[id] else {
+                                return true
+                            }
+                            waiter.timeoutTask = timeoutTask
+                            return false
+                        }
+                        if shouldCancelTimer {
+                            timeoutTask.cancel()
+                        } else {
+                            onSuspended?()
+                        }
+                    }
+                }
+            } onCancel: {
+                self.failWaiter(id: id, error: CancellationError())
             }
         }
 
@@ -53,13 +151,37 @@ final class ImageRequestCoordinatorTests: XCTestCase {
             resolve(.failure(error))
         }
 
+        private func failWaiter(id: UInt64, error: Error) {
+            let (continuation, timer): (CheckedContinuation<Output, Error>?, Task<Void, Never>?) = lock.withLock {
+                guard let waiter = waiters[id] else {
+                    return (nil, nil)
+                }
+                let timer = waiter.timeoutTask
+                waiter.timeoutTask = nil
+                if let cont = waiter.continuation {
+                    waiters.removeValue(forKey: id)
+                    return (cont, timer)
+                }
+                if waiter.earlyFailure == nil {
+                    waiter.earlyFailure = error
+                }
+                return (nil, timer)
+            }
+            timer?.cancel()
+            continuation?.resume(throwing: error)
+        }
+
         private func resolve(_ newResult: Result<Output, Error>) {
-            let pending: [CheckedContinuation<Output, Error>] = lock.withLock {
-                guard result == nil else { return [] }
+            let (pending, timers): ([CheckedContinuation<Output, Error>], [Task<Void, Never>]) = lock.withLock {
+                guard result == nil else { return ([], []) }
                 result = newResult
-                let list = waiters
+                let continuations = waiters.values.compactMap(\.continuation)
+                let activeTimers = waiters.values.compactMap(\.timeoutTask)
                 waiters.removeAll()
-                return list
+                return (continuations, activeTimers)
+            }
+            for timer in timers {
+                timer.cancel()
             }
             for continuation in pending {
                 continuation.resume(with: newResult)
@@ -161,41 +283,214 @@ final class ImageRequestCoordinatorTests: XCTestCase {
     }
 
     private final class WaiterObserver: @unchecked Sendable {
+        private final class Waiter {
+            let key: ImageRequestKey
+            let target: Int
+            var continuation: CheckedContinuation<Void, Error>?
+            var earlyFailure: Error?
+            var timeoutTask: Task<Void, Never>?
+
+            init(key: ImageRequestKey, target: Int) {
+                self.key = key
+                self.target = target
+            }
+        }
+
         private let lock = NSLock()
         private var counts: [ImageRequestKey: Int] = [:]
-        private var waiters: [(key: ImageRequestKey, target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        private var waiters: [UInt64: Waiter] = [:]
+        private var nextID: UInt64 = 1
 
         func record(key: ImageRequestKey, count: Int) {
-            let ready: [CheckedContinuation<Void, Never>] = lock.withLock {
+            let (ready, timers): ([CheckedContinuation<Void, Error>], [Task<Void, Never>]) = lock.withLock {
                 counts[key] = count
-                var matched: [CheckedContinuation<Void, Never>] = []
-                waiters.removeAll { entry in
-                    if entry.key == key && count == entry.target {
-                        matched.append(entry.continuation)
-                        return true
+                var matchedContinuations: [CheckedContinuation<Void, Error>] = []
+                var matchedTimers: [Task<Void, Never>] = []
+                var matchedIDs: [UInt64] = []
+                for (id, waiter) in waiters where waiter.key == key && count == waiter.target {
+                    matchedIDs.append(id)
+                    if let cont = waiter.continuation {
+                        matchedContinuations.append(cont)
                     }
-                    return false
+                    if let timer = waiter.timeoutTask {
+                        matchedTimers.append(timer)
+                    }
                 }
-                return matched
+                for id in matchedIDs {
+                    waiters.removeValue(forKey: id)
+                }
+                return (matchedContinuations, matchedTimers)
+            }
+            for timer in timers {
+                timer.cancel()
             }
             for continuation in ready {
                 continuation.resume()
             }
         }
 
-        func wait(for key: ImageRequestKey, count target: Int) async {
-            await withCheckedContinuation { continuation in
-                let alreadyMet: Bool = lock.withLock {
-                    if (counts[key] ?? 0) == target {
-                        return true
-                    }
-                    waiters.append((key, target, continuation))
-                    return false
-                }
-                if alreadyMet {
-                    continuation.resume()
-                }
+        func wait(
+            for key: ImageRequestKey,
+            count target: Int,
+            timeout: TimeInterval = ImageRequestCoordinatorTests.defaultWaitTimeout,
+            waitingFor description: String? = nil,
+            onSuspended: (@Sendable () -> Void)? = nil
+        ) async throws {
+            try Task.checkCancellation()
+            let waitDescription = description ?? "waiter count to reach \(target)"
+            let id: UInt64 = lock.withLock {
+                let current = nextID
+                nextID += 1
+                waiters[current] = Waiter(key: key, target: target)
+                return current
             }
+
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let (immediate, shouldStartTimer): (Result<Void, Error>?, Bool) = lock.withLock {
+                        if (counts[key] ?? 0) == target {
+                            waiters.removeValue(forKey: id)
+                            return (.success(()), false)
+                        }
+                        guard let waiter = waiters[id] else {
+                            return (.success(()), false)
+                        }
+                        if let earlyFailure = waiter.earlyFailure {
+                            waiters.removeValue(forKey: id)
+                            return (.failure(earlyFailure), false)
+                        }
+                        waiter.continuation = continuation
+                        return (nil, true)
+                    }
+                    if let immediate {
+                        continuation.resume(with: immediate)
+                        return
+                    }
+                    if shouldStartTimer {
+                        let nanos = UInt64(max(0, timeout) * 1_000_000_000)
+                        let timeoutTask = Task.detached { [weak self] in
+                            do {
+                                try await Task.sleep(nanoseconds: nanos)
+                            } catch {
+                                return
+                            }
+                            self?.failWaiter(
+                                id: id,
+                                error: WaitTimeoutError(what: waitDescription, timeoutSeconds: timeout)
+                            )
+                        }
+                        let shouldCancelTimer: Bool = lock.withLock {
+                            guard let waiter = waiters[id] else {
+                                return true
+                            }
+                            waiter.timeoutTask = timeoutTask
+                            return false
+                        }
+                        if shouldCancelTimer {
+                            timeoutTask.cancel()
+                        } else {
+                            onSuspended?()
+                        }
+                    }
+                }
+            } onCancel: {
+                self.failWaiter(id: id, error: CancellationError())
+            }
+        }
+
+        private func failWaiter(id: UInt64, error: Error) {
+            let (continuation, timer): (CheckedContinuation<Void, Error>?, Task<Void, Never>?) = lock.withLock {
+                guard let waiter = waiters[id] else {
+                    return (nil, nil)
+                }
+                let timer = waiter.timeoutTask
+                waiter.timeoutTask = nil
+                if let cont = waiter.continuation {
+                    waiters.removeValue(forKey: id)
+                    return (cont, timer)
+                }
+                if waiter.earlyFailure == nil {
+                    waiter.earlyFailure = error
+                }
+                return (nil, timer)
+            }
+            timer?.cancel()
+            continuation?.resume(throwing: error)
+        }
+    }
+
+    private func awaitValue<T: Sendable>(
+        of task: Task<T, Error>,
+        timeout: TimeInterval = ImageRequestCoordinatorTests.defaultWaitTimeout,
+        waitingFor description: String,
+        onSuspended: (@Sendable () -> Void)? = nil
+    ) async throws -> T {
+        let gate = AsyncGate<T>()
+        let forwarder = Task {
+            do {
+                gate.open(with: try await task.value)
+            } catch {
+                gate.fail(with: error)
+            }
+        }
+        defer { forwarder.cancel() }
+        return try await gate.wait(
+            timeout: timeout,
+            waitingFor: description,
+            onSuspended: onSuspended
+        )
+    }
+
+    private func requireGate<Output: Sendable>(
+        _ gate: AsyncGate<Output>,
+        timeout: TimeInterval = ImageRequestCoordinatorTests.defaultWaitTimeout,
+        waitingFor description: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> Output? {
+        do {
+            return try await gate.wait(timeout: timeout, waitingFor: description)
+        } catch let error as WaitTimeoutError {
+            XCTFail(error.description, file: file, line: line)
+            return nil
+        }
+    }
+
+    private func requireWaiterCount(
+        _ observer: WaiterObserver,
+        for key: ImageRequestKey,
+        count target: Int,
+        timeout: TimeInterval = ImageRequestCoordinatorTests.defaultWaitTimeout,
+        waitingFor description: String? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> Bool {
+        do {
+            try await observer.wait(
+                for: key,
+                count: target,
+                timeout: timeout,
+                waitingFor: description
+            )
+            return true
+        } catch let error as WaitTimeoutError {
+            XCTFail(error.description, file: file, line: line)
+            return false
+        }
+    }
+
+    private func requireValue<T: Sendable>(
+        of task: Task<T, Error>,
+        timeout: TimeInterval = ImageRequestCoordinatorTests.defaultWaitTimeout,
+        waitingFor description: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> T? {
+        do {
+            return try await awaitValue(of: task, timeout: timeout, waitingFor: description)
+        } catch let error as WaitTimeoutError {
+            XCTFail(error.description, file: file, line: line)
+            return nil
         }
     }
 
@@ -225,8 +520,11 @@ final class ImageRequestCoordinatorTests: XCTestCase {
     func testA1_ConcurrentIdenticalRequestsCoalesceToSingleLoaderCall() async throws {
         let clock = TestClock()
         let observer = WaiterObserver()
+        let loaderStarted = AsyncGate<Void>()
         let gate = AsyncGate<String>()
         let calls = AtomicCounter()
+
+        defer { gate.fail(with: CancellationError()) }
 
         let coordinator = ImageRequestCoordinator<String>(
             negativeTTL: 15,
@@ -237,6 +535,7 @@ final class ImageRequestCoordinatorTests: XCTestCase {
             },
             loader: { _ in
                 calls.increment()
+                loaderStarted.open(with: ())
                 return try await gate.wait()
             }
         )
@@ -258,8 +557,22 @@ final class ImageRequestCoordinatorTests: XCTestCase {
                 try await coordinator.load(for: reqKey)
             }
         }
+        defer {
+            for task in tasks {
+                task.cancel()
+            }
+        }
 
-        await observer.wait(for: key, count: consumerCount)
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: consumerCount,
+            waitingFor: "all \(consumerCount) coalesced consumers to register"
+        ) else { return }
+        guard try await requireGate(
+            loaderStarted,
+            waitingFor: "coalesced loader call to start"
+        ) != nil else { return }
         XCTAssertEqual(calls.value, 1)
         XCTAssertEqual(coordinator.inFlightCount, 1)
         XCTAssertEqual(coordinator.waiterCount(for: key), consumerCount)
@@ -267,8 +580,12 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         gate.open(with: "img-payload-1")
 
         var results: [String] = []
-        for task in tasks {
-            results.append(try await task.value)
+        for (idx, task) in tasks.enumerated() {
+            guard let value = try await requireValue(
+                of: task,
+                waitingFor: "coalesced consumer \(idx) to complete"
+            ) else { return }
+            results.append(value)
         }
 
         XCTAssertEqual(results, Array(repeating: "img-payload-1", count: consumerCount))
@@ -282,6 +599,7 @@ final class ImageRequestCoordinatorTests: XCTestCase {
     func testA2_SingleConsumerCancellationDoesNotCancelSharedLoad() async throws {
         let clock = TestClock()
         let observer = WaiterObserver()
+        let loaderStarted = AsyncGate<Void>()
         let gate = CancellableGate<String>()
         let calls = AtomicCounter()
 
@@ -294,6 +612,7 @@ final class ImageRequestCoordinatorTests: XCTestCase {
             },
             loader: { _ in
                 calls.increment()
+                loaderStarted.open(with: ())
                 return try await gate.wait()
             }
         )
@@ -306,27 +625,49 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         let t1 = Task { try await coordinator.load(for: key) }
         let t2 = Task { try await coordinator.load(for: key) }
         let t3 = Task { try await coordinator.load(for: key) }
+        defer {
+            t1.cancel()
+            t2.cancel()
+            t3.cancel()
+        }
 
-        await observer.wait(for: key, count: 3)
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: 3,
+            waitingFor: "3 consumers to register as waiters"
+        ) else { return }
+        guard try await requireGate(
+            loaderStarted,
+            waitingFor: "shared loader call to start"
+        ) != nil else { return }
         XCTAssertEqual(calls.value, 1)
 
         t1.cancel()
         do {
-            _ = try await t1.value
+            guard try await requireValue(
+                of: t1,
+                waitingFor: "cancelled consumer t1 to exit"
+            ) != nil else { return }
             XCTFail("Expected t1 to throw CancellationError")
         } catch is CancellationError {
             // Expected
         }
 
-        await observer.wait(for: key, count: 2)
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: 2,
+            waitingFor: "waiter count to drop to 2 after t1 cancellation"
+        ) else { return }
         XCTAssertFalse(gate.wasCancelled)
         XCTAssertEqual(coordinator.inFlightCount, 1)
         XCTAssertEqual(coordinator.waiterCount(for: key), 2)
 
         gate.open(with: "shared-success")
 
-        let r2 = try await t2.value
-        let r3 = try await t3.value
+        guard let r2 = try await requireValue(of: t2, waitingFor: "remaining consumer t2 to complete") else { return }
+        guard let r3 = try await requireValue(of: t3, waitingFor: "remaining consumer t3 to complete") else { return }
         XCTAssertEqual(r2, "shared-success")
         XCTAssertEqual(r3, "shared-success")
         XCTAssertEqual(calls.value, 1)
@@ -366,7 +707,12 @@ final class ImageRequestCoordinatorTests: XCTestCase {
 
         let t1 = Task { try await coordinator.load(for: key) }
         let t2 = Task { try await coordinator.load(for: key) }
-        await observer.wait(for: key, count: 2)
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: 2,
+            waitingFor: "2 consumers to register before cancelling all"
+        ) else { return }
 
         t1.cancel()
         do {
@@ -381,7 +727,10 @@ final class ImageRequestCoordinatorTests: XCTestCase {
             XCTFail("Expected t2 cancellation")
         } catch is CancellationError {}
 
-        try await loaderCancelled.wait()
+        guard try await requireGate(
+            loaderCancelled,
+            waitingFor: "shared loader task to observe cancellation"
+        ) != nil else { return }
         XCTAssertTrue(firstGate.wasCancelled)
         XCTAssertEqual(coordinator.inFlightCount, 0)
         XCTAssertEqual(coordinator.negativeEntryCount, 0)
@@ -426,8 +775,16 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         )
 
         let task = Task { try await coordinator.load(for: key) }
-        try await loaderStarted.wait()
-        await observer.wait(for: key, count: 1)
+        guard try await requireGate(
+            loaderStarted,
+            waitingFor: "cancelled loader call to start"
+        ) != nil else { return }
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: 1,
+            waitingFor: "waiter count to reach 1 before cancellation"
+        ) else { return }
 
         task.cancel()
         do {
@@ -437,7 +794,10 @@ final class ImageRequestCoordinatorTests: XCTestCase {
 
         // Release the cancelled underlying task to unwind and throw a non-cancellation error.
         releaseUnwind.open(with: ())
-        try await loaderFinished.wait()
+        guard try await requireGate(
+            loaderFinished,
+            waitingFor: "cancelled loader unwind to finish"
+        ) != nil else { return }
 
         // Must not have poisoned the negative cache.
         XCTAssertEqual(coordinator.negativeEntryCount, 0)
@@ -488,8 +848,14 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         let firstStarted = AsyncGate<Void>()
         let releaseFirst = AsyncGate<Void>()
         let firstFinished = AsyncGate<Void>()
+        let secondStarted = AsyncGate<Void>()
         let secondGate = AsyncGate<String>()
         let calls = AtomicCounter()
+
+        defer {
+            releaseFirst.open(with: ())
+            secondGate.fail(with: CancellationError())
+        }
 
         let coordinator = ImageRequestCoordinator<String>(
             negativeTTL: 30,
@@ -506,6 +872,7 @@ final class ImageRequestCoordinatorTests: XCTestCase {
                     defer { firstFinished.open(with: ()) }
                     throw StubError.forcedAfterCancel
                 }
+                secondStarted.open(with: ())
                 return try await secondGate.wait()
             }
         )
@@ -516,28 +883,52 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         )
 
         let t1 = Task { try await coordinator.load(for: key) }
-        try await firstStarted.wait()
-        await observer.wait(for: key, count: 1)
+        defer { t1.cancel() }
+        guard try await requireGate(
+            firstStarted,
+            waitingFor: "first loader call to start"
+        ) != nil else { return }
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: 1,
+            waitingFor: "first consumer waiter count to reach 1"
+        ) else { return }
 
         t1.cancel()
         do {
-            _ = try await t1.value
+            guard try await requireValue(
+                of: t1,
+                waitingFor: "cancelled first consumer to exit"
+            ) != nil else { return }
             XCTFail("Expected CancellationError")
         } catch is CancellationError {}
 
         // Start a brand-new load for the same key BEFORE the cancelled first load unwinds.
         let t2 = Task { try await coordinator.load(for: key) }
-        await observer.wait(for: key, count: 1)
+        defer { t2.cancel() }
+        guard try await requireGate(
+            secondStarted,
+            waitingFor: "second loader call to start"
+        ) != nil else { return }
         XCTAssertEqual(calls.value, 2)
+        XCTAssertEqual(coordinator.inFlightCount, 1)
+        XCTAssertEqual(coordinator.waiterCount(for: key), 1)
 
         // Let the cancelled first load finish unwinding and throw; it must not disturb t2 or poison cache.
         releaseFirst.open(with: ())
-        try await firstFinished.wait()
+        guard try await requireGate(
+            firstFinished,
+            waitingFor: "cancelled first loader unwind to finish"
+        ) != nil else { return }
         XCTAssertEqual(coordinator.inFlightCount, 1)
         XCTAssertEqual(coordinator.negativeEntryCount, 0)
 
         secondGate.open(with: "second-ok")
-        let result = try await t2.value
+        guard let result = try await requireValue(
+            of: t2,
+            waitingFor: "second consumer to complete"
+        ) else { return }
         XCTAssertEqual(result, "second-ok")
         XCTAssertEqual(coordinator.inFlightCount, 0)
         XCTAssertEqual(coordinator.negativeEntryCount, 0)
@@ -705,8 +1096,11 @@ final class ImageRequestCoordinatorTests: XCTestCase {
     func testA3_ConcurrentConsumersShareSingleFailureAndSubsequentRepeatHitsNegativeCache() async throws {
         let clock = TestClock(2_500)
         let observer = WaiterObserver()
+        let loaderStarted = AsyncGate<Void>()
         let gate = AsyncGate<String>()
         let calls = AtomicCounter()
+
+        defer { gate.fail(with: CancellationError()) }
 
         let coordinator = ImageRequestCoordinator<String>(
             negativeTTL: 10,
@@ -717,6 +1111,7 @@ final class ImageRequestCoordinatorTests: XCTestCase {
             },
             loader: { _ in
                 calls.increment()
+                loaderStarted.open(with: ())
                 return try await gate.wait()
             }
         )
@@ -729,14 +1124,31 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         let tasks = (0..<4).map { _ in
             Task { try await coordinator.load(for: key) }
         }
-        await observer.wait(for: key, count: 4)
+        defer {
+            for task in tasks {
+                task.cancel()
+            }
+        }
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: 4,
+            waitingFor: "4 concurrent consumers to register"
+        ) else { return }
+        guard try await requireGate(
+            loaderStarted,
+            waitingFor: "shared failing loader call to start"
+        ) != nil else { return }
         XCTAssertEqual(calls.value, 1)
 
         gate.fail(with: StubError.transient(42))
 
-        for task in tasks {
+        for (idx, task) in tasks.enumerated() {
             do {
-                _ = try await task.value
+                guard try await requireValue(
+                    of: task,
+                    waitingFor: "failing consumer \(idx) to receive shared error"
+                ) != nil else { return }
                 XCTFail("Expected shared failure")
             } catch let error as StubError {
                 XCTAssertEqual(error, .transient(42))
@@ -821,10 +1233,10 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         let tC = Task { try await coordinator.load(for: keyDiffSessionURL) }
         let tD = Task { try await coordinator.load(for: keyDiffExplicitScope) }
 
-        await observer.wait(for: keyBase, count: 1)
-        await observer.wait(for: keyDiffTag, count: 1)
-        await observer.wait(for: keyDiffSessionURL, count: 1)
-        await observer.wait(for: keyDiffExplicitScope, count: 1)
+        guard try await requireWaiterCount(observer, for: keyBase, count: 1, waitingFor: "keyBase waiter count to reach 1") else { return }
+        guard try await requireWaiterCount(observer, for: keyDiffTag, count: 1, waitingFor: "keyDiffTag waiter count to reach 1") else { return }
+        guard try await requireWaiterCount(observer, for: keyDiffSessionURL, count: 1, waitingFor: "keyDiffSessionURL waiter count to reach 1") else { return }
+        guard try await requireWaiterCount(observer, for: keyDiffExplicitScope, count: 1, waitingFor: "keyDiffExplicitScope waiter count to reach 1") else { return }
         XCTAssertEqual(coordinator.inFlightCount, 4)
 
         // Fail keyBase while succeeding all other variants.
@@ -934,6 +1346,123 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(secondSuccess, "healthy-4")
         XCTAssertEqual(calls.value, 4)
         XCTAssertEqual(coordinator.negativeEntryCount, 0)
+    }
+
+    func testBoundedWaitHelpersFailOnTimeoutAndExitPromptlyOnCancellation() async throws {
+        // 1. AsyncGate bounded wait times out with a clear message naming what did not happen.
+        let neverGate = AsyncGate<Void>()
+        do {
+            try await neverGate.wait(
+                timeout: 0.05,
+                waitingFor: "never-arriving gate signal"
+            )
+            XCTFail("Expected WaitTimeoutError")
+        } catch let error as WaitTimeoutError {
+            XCTAssertTrue(error.description.contains("never-arriving gate signal"))
+        }
+
+        // 2. AsyncGate bounded wait exits promptly when the waiting task is cancelled even if signal never comes.
+        let gateSuspended = AsyncGate<Void>()
+        let cancelledGateWait = Task {
+            try await neverGate.wait(
+                timeout: 60.0,
+                waitingFor: "cancelled gate signal",
+                onSuspended: { gateSuspended.open(with: ()) }
+            )
+        }
+        try await gateSuspended.wait(
+            timeout: Self.defaultWaitTimeout,
+            waitingFor: "gate waiter to suspend"
+        )
+        cancelledGateWait.cancel()
+        do {
+            _ = try await awaitValue(
+                of: cancelledGateWait,
+                waitingFor: "cancelled gate waiter to exit"
+            )
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+
+        // 3. WaiterObserver bounded wait times out with clear message and exits promptly on cancellation.
+        let observer = WaiterObserver()
+        let key = ImageRequestKey(
+            url: makeURL("/Items/wait-helper/Images/Primary?tag=v1"),
+            maxPixel: 120
+        )
+        do {
+            try await observer.wait(
+                for: key,
+                count: 1,
+                timeout: 0.05,
+                waitingFor: "never-arriving waiter registration"
+            )
+            XCTFail("Expected WaitTimeoutError")
+        } catch let error as WaitTimeoutError {
+            XCTAssertTrue(error.description.contains("never-arriving waiter registration"))
+        }
+
+        let observerSuspended = AsyncGate<Void>()
+        let cancelledObserverWait = Task {
+            try await observer.wait(
+                for: key,
+                count: 1,
+                timeout: 60.0,
+                waitingFor: "cancelled waiter registration",
+                onSuspended: { observerSuspended.open(with: ()) }
+            )
+        }
+        try await observerSuspended.wait(
+            timeout: Self.defaultWaitTimeout,
+            waitingFor: "observer waiter to suspend"
+        )
+        cancelledObserverWait.cancel()
+        do {
+            _ = try await awaitValue(
+                of: cancelledObserverWait,
+                waitingFor: "cancelled observer waiter to exit"
+            )
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+
+        // 4. awaitValue times out when a task never completes and exits promptly when caller is cancelled.
+        let stuckGate = AsyncGate<String>()
+        let stuckTask = Task { try await stuckGate.wait() }
+        defer {
+            stuckTask.cancel()
+            stuckGate.fail(with: CancellationError())
+        }
+        do {
+            _ = try await awaitValue(
+                of: stuckTask,
+                timeout: 0.05,
+                waitingFor: "never-completing consumer task"
+            )
+            XCTFail("Expected WaitTimeoutError")
+        } catch let error as WaitTimeoutError {
+            XCTAssertTrue(error.description.contains("never-completing consumer task"))
+        }
+
+        let awaitSuspended = AsyncGate<Void>()
+        let cancelledAwait = Task {
+            try await self.awaitValue(
+                of: stuckTask,
+                timeout: 60.0,
+                waitingFor: "cancelled consumer await",
+                onSuspended: { awaitSuspended.open(with: ()) }
+            )
+        }
+        try await awaitSuspended.wait(
+            timeout: Self.defaultWaitTimeout,
+            waitingFor: "task waiter to suspend"
+        )
+        cancelledAwait.cancel()
+        do {
+            _ = try await awaitValue(
+                of: cancelledAwait,
+                waitingFor: "cancelled task waiter to exit"
+            )
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
     }
 }
 

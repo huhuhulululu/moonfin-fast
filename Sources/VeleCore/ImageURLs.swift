@@ -1,21 +1,38 @@
 import Foundation
 
 public enum VeleImageURLs {
+    private static func taggedURL(
+        itemId: String?,
+        type: String,
+        tag: String?,
+        maxWidth: Int?,
+        client: VeleClient
+    ) -> URL? {
+        guard let itemId, !itemId.isEmpty,
+              let tag, !tag.isEmpty else {
+            return nil
+        }
+        return client.imageURL(itemId: itemId, type: type, tag: tag, maxWidth: maxWidth)
+    }
+
     public static func backdropURL(for item: VeleItem, client: VeleClient) -> URL? {
-        if let tag = item.backdropTag {
-            return client.imageURL(itemId: item.id, type: "Backdrop", tag: tag, maxWidth: 1200)
+        if let url = taggedURL(itemId: item.id, type: "Backdrop", tag: item.backdropTag, maxWidth: 1200, client: client) {
+            return url
         }
-        if let pid = item.parentThumbItemId, let ptag = item.parentThumbTag {
-            return client.imageURL(itemId: pid, type: "Thumb", tag: ptag, maxWidth: 600)
+        if let url = taggedURL(itemId: item.parentBackdropItemId, type: "Backdrop", tag: item.parentBackdropTag, maxWidth: 1200, client: client) {
+            return url
         }
-        return client.imageURL(itemId: item.id, type: "Backdrop", maxWidth: 1200)
+        if let url = taggedURL(itemId: item.parentThumbItemId, type: "Thumb", tag: item.parentThumbTag, maxWidth: 600, client: client) {
+            return url
+        }
+        return nil
     }
 
     public static func thumbURL(for item: VeleItem, maxWidth: Int? = 320, client: VeleClient) -> URL? {
-        if let pid = item.parentThumbItemId, let ptag = item.parentThumbTag {
-            return client.imageURL(itemId: pid, type: "Thumb", tag: ptag, maxWidth: maxWidth)
+        if let url = taggedURL(itemId: item.parentThumbItemId, type: "Thumb", tag: item.parentThumbTag, maxWidth: maxWidth, client: client) {
+            return url
         }
-        return client.imageURL(itemId: item.id, type: "Thumb", tag: item.thumbTag, maxWidth: maxWidth)
+        return taggedURL(itemId: item.id, type: "Thumb", tag: item.thumbTag, maxWidth: maxWidth, client: client)
     }
 
     public static func imageURL(
@@ -29,18 +46,26 @@ public enum VeleImageURLs {
             return backdropURL(for: item, client: client)
         case "Thumb":
             return thumbURL(for: item, maxWidth: maxWidth, client: client)
+        case "Primary":
+            return taggedURL(itemId: item.id, type: "Primary", tag: item.primaryTag, maxWidth: maxWidth, client: client)
         default:
-            return client.imageURL(itemId: item.id, type: type, tag: item.primaryTag, maxWidth: maxWidth)
+            return nil
         }
     }
 
     public static func cardURL(for item: VeleItem, client: VeleClient) -> URL? {
-        if item.primaryTag != nil {
-            return imageURL(for: item, type: "Primary", maxWidth: 320, client: client)
+        if let url = taggedURL(itemId: item.id, type: "Primary", tag: item.primaryTag, maxWidth: 320, client: client) {
+            return url
         }
-        if let pid = item.parentThumbItemId, let ptag = item.parentThumbTag {
-            return client.imageURL(itemId: pid, type: "Thumb", tag: ptag, maxWidth: 400)
+        if let url = taggedURL(itemId: item.seriesId, type: "Primary", tag: item.seriesPrimaryImageTag, maxWidth: 320, client: client) {
+            return url
         }
-        return imageURL(for: item, type: "Primary", maxWidth: 320, client: client)
+        if let url = taggedURL(itemId: item.parentThumbItemId, type: "Thumb", tag: item.parentThumbTag, maxWidth: 400, client: client) {
+            return url
+        }
+        if let url = taggedURL(itemId: item.parentBackdropItemId, type: "Backdrop", tag: item.parentBackdropTag, maxWidth: 600, client: client) {
+            return url
+        }
+        return nil
     }
 }

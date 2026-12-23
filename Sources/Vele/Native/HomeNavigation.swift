@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import SwiftUI
 import VeleCore
@@ -10,13 +11,24 @@ final class HomeSearchCoordinator: ObservableObject {
     @Published private(set) var searchResults: [VeleItem] = []
     @Published private(set) var isSearching = false
 
+    private(set) weak var hostWindow: NSWindow?
     private let customPerformSearch: SearchHandler?
     private weak var boundAppState: AppState?
     private var flow: HomeSearchFlow<VeleItem>?
     private var sessionCancellable: AnyCancellable?
 
-    init(performSearch: SearchHandler? = nil) {
+    init(
+        hostWindow: NSWindow? = nil,
+        performSearch: SearchHandler? = nil
+    ) {
+        self.hostWindow = hostWindow
         self.customPerformSearch = performSearch
+    }
+
+    func setHostWindow(_ window: NSWindow?) {
+        if hostWindow !== window {
+            hostWindow = window
+        }
     }
 
     func bind(appState: AppState) {
@@ -69,7 +81,7 @@ final class HomeSearchCoordinator: ObservableObject {
 
     func handleSessionChange(to sessionKey: HomeSearchSessionKey?) {
         if flow?.syncSession(sessionKey) == true {
-            HomeWindowSearchFocus.endToolbarSearchInteraction()
+            HomeWindowSearchFocus.endToolbarSearchInteraction(in: hostWindow)
         }
     }
 
@@ -95,6 +107,7 @@ final class HomeSearchCoordinator: ObservableObject {
 
     func focusSearch() {
         flow?.focusSearch()
+        HomeWindowSearchFocus.focusToolbarSearchField(in: hostWindow)
     }
 
     @discardableResult
@@ -104,12 +117,12 @@ final class HomeSearchCoordinator: ObservableObject {
 
     func clearSearch() {
         _ = flow?.clear()
-        HomeWindowSearchFocus.endToolbarSearchInteraction()
+        HomeWindowSearchFocus.endToolbarSearchInteraction(in: hostWindow)
     }
 
     func escapeSearch() {
         _ = flow?.escape()
-        HomeWindowSearchFocus.endToolbarSearchInteraction()
+        HomeWindowSearchFocus.endToolbarSearchInteraction(in: hostWindow)
     }
 
     func refreshHome() {
@@ -169,13 +182,11 @@ struct HomeNavigation<Content: View>: View {
             HomeCommandsModifier(
                 canHandleEscape: coordinator.searchState.canHandleEscape,
                 isModalPresented: state.detail != nil || state.playback != nil,
+                onHostWindowChange: { coordinator.setHostWindow($0) },
                 onFocusSearch: { coordinator.focusSearch() },
                 onEscape: { coordinator.escapeSearch() }
             )
         )
-        .onChange(of: coordinator.searchState.focusRevision) { _, _ in
-            HomeWindowSearchFocus.focusToolbarSearchField()
-        }
         .onChange(of: HomeSearchSessionKey(session: state.session)) { _, newSessionKey in
             coordinator.handleSessionChange(to: newSessionKey)
         }

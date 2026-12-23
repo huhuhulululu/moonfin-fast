@@ -1187,4 +1187,34 @@ final class LibraryBrowseTests: XCTestCase {
 
         XCTAssertTrue(server.recordedRequests().isEmpty)
     }
+
+    func testEnvelopeIntParsingHandlesZeroOneAndBooleans() throws {
+        let zeroJSON = try JSONSerialization.jsonObject(
+            with: Data(#"{"Items":[],"TotalRecordCount":0,"StartIndex":0}"#.utf8)
+        )
+        let zeroPage = try LibraryBrowseCodec.parsePage(from: zeroJSON, requestedStartIndex: 0, requestedLimit: 10)
+        XCTAssertEqual(zeroPage.totalRecordCount, 0)
+        XCTAssertEqual(zeroPage.startIndex, 0)
+
+        let oneJSON = try JSONSerialization.jsonObject(
+            with: Data(#"{"Items":[{"Id":"id-1","Name":"Item 1","Type":"Movie"}],"TotalRecordCount":1,"StartIndex":1}"#.utf8)
+        )
+        let onePage = try LibraryBrowseCodec.parsePage(from: oneJSON, requestedStartIndex: 0, requestedLimit: 10)
+        XCTAssertEqual(onePage.totalRecordCount, 1)
+        XCTAssertEqual(onePage.startIndex, 1)
+
+        let boolJSON = try JSONSerialization.jsonObject(
+            with: Data(#"{"Items":[],"TotalRecordCount":true,"StartIndex":true}"#.utf8)
+        )
+        let boolPage = try LibraryBrowseCodec.parsePage(from: boolJSON, requestedStartIndex: 0, requestedLimit: 10)
+        XCTAssertNil(boolPage.totalRecordCount)
+        XCTAssertEqual(boolPage.startIndex, 0)
+
+        let falseJSON = try JSONSerialization.jsonObject(
+            with: Data(#"{"Items":[],"TotalRecordCount":false,"StartIndex":false}"#.utf8)
+        )
+        let falsePage = try LibraryBrowseCodec.parsePage(from: falseJSON, requestedStartIndex: 4, requestedLimit: 10)
+        XCTAssertNil(falsePage.totalRecordCount)
+        XCTAssertEqual(falsePage.startIndex, 4)
+    }
 }

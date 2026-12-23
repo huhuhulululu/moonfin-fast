@@ -316,8 +316,16 @@ enum LibraryBrowseCodec {
         )
     }
 
+    #if !canImport(Darwin)
+    private static let boolObjCType = String(cString: NSNumber(value: true).objCType)
+    private static let intObjCType = String(cString: NSNumber(value: 0).objCType)
+    #endif
+
     private static func intValue(_ raw: Any?) -> Int? {
         guard let raw else { return nil }
+        if type(of: raw) == Bool.self {
+            return nil
+        }
         #if canImport(Darwin)
         if let number = raw as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
@@ -327,16 +335,14 @@ enum LibraryBrowseCodec {
         }
         return raw as? Int
         #else
-        if raw is Bool {
-            return nil
-        }
-        if let value = raw as? Int {
-            return value
-        }
         if let number = raw as? NSNumber {
+            // Use objCType when Linux Foundation distinguishes Bool from Int; otherwise prefer the number.
+            if boolObjCType != intObjCType, String(cString: number.objCType) == boolObjCType {
+                return nil
+            }
             return number.intValue
         }
-        return nil
+        return raw as? Int
         #endif
     }
 }

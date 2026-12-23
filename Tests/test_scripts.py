@@ -1,4 +1,6 @@
+import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import shutil
@@ -136,6 +138,83 @@ class ScriptTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertNotEqual(bundle(invalid), 0)
                 self.assertTrue(other.is_dir() and link.is_symlink() and regular.is_file())
+
+    def test_accept_layout_and_binary_identity(self):
+        app = self.root / "Next.app"
+        binary = app / "Contents/MacOS/Vele"
+        binary.parent.mkdir(parents=True)
+        candidate = self.root / "candidate"
+        candidate.write_text('''#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+assert sys.argv[1] == "--selftest" and sys.argv[3] == "--snapshot"
+pathlib.Path(sys.argv[4]).touch()
+pathlib.Path(sys.argv[2]).write_text(json.dumps({
+    "pid": os.getpid(),
+    "binarySha256": os.getenv("REPORT_SHA") or hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+    "window": {"visible": True}, "home": {"rows": [{"failedImages": 0}]}
+}))
+''')
+        candidate.chmod(0o755)
+        shutil.copy(candidate, binary)
+        run_accept = r'''
+            function /usr/bin/log {
+                local pid
+                pid=$(python3 -c 'import json; print(json.load(open("selftest.json"))["pid"])')
+                [[ "$*" == *"processID == $pid AND"* ]] || return 1
+                printf '%s\n' '{"eventMessage":"Unable to simultaneously satisfy constraints"}'
+            }
+            function date {
+                if [[ "$SWAP" == 1 ]]; then cp candidate "$VELE_NEXT_APP/Contents/MacOS/Vele"; fi
+                command date "$@"
+            }
+            source "$1"
+        '''
+        cases = [
+            (0, False, "", False),
+            (1, False, "", True),
+            (1, False, "0" * 64, False),
+            (1, True, "", False),
+        ]
+        for limit, swap, report_sha, passed in cases:
+            with self.subTest(limit=limit, swap=swap, report_sha=report_sha):
+                if swap:
+                    binary.write_text("#!/bin/sh\nexit 9\n")
+                result = subprocess.run(
+                    ["bash", "-c", run_accept, "bash", TESTS.parent / "scripts/accept.sh"],
+                    cwd=self.root, capture_output=True, text=True, timeout=10,
+                    env=dict(
+                        PATH=self.env["PATH"], VELE_NEXT_APP=str(app), VELE_ACCEPT_DIR=str(self.root),
+                        MAX_LAYOUT_CONFLICTS=str(limit), SWAP=str(int(swap)), REPORT_SHA=report_sha,
+                    ),
+                )
+                self.assertEqual(result.returncode, int(not passed), result.stdout + result.stderr)
+                report = json.loads((self.root / "accept-result.json").read_text())
+                self.assertIs(report["pass"], passed)
+                self.assertIn("conflicts=1", result.stdout)
+                if passed:
+                    self.assertEqual(report["binarySha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
+                if swap or report_sha:
+                    self.assertIn("FAIL binarySha256", result.stdout)
+
+    def test_promote_gate_script(self):
+        backup = self.root / "ExistingBackup.app"
+        backup.mkdir()
+        marker = backup / "marker"
+        marker.touch()
+        result = subprocess.run(
+            ["bash", str(TESTS / "scripts" / "promote_gate_test.sh")],
+            cwd=TESTS.parent,
+            env=dict(self.env, VELE_PREV_APP=str(backup)),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertTrue(marker.is_file())
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"promote_gate_test.sh failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
 
 
 if __name__ == "__main__":

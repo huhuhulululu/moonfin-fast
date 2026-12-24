@@ -190,11 +190,12 @@ final class ServerScopeTests: XCTestCase {
     cache.saveHome([resumeRow(itemId: "item-hit", positionTicks: ticks)], session: session)
     cache.saveLibraries([VeleItem(id: "lib-hit", name: "Lib", type: "CollectionFolder")], session: session)
 
-    let catalog2 = VeleServerCatalog(defaults: suite, cache: VeleCache(root: root))
+    let reopenedCache = VeleCache(root: root)
+    let catalog2 = VeleServerCatalog(defaults: suite, cache: reopenedCache)
     XCTAssertEqual(catalog2.activeScope, VeleServerScope(session: session))
-    let loadedTicks = cache.loadHome(session: try XCTUnwrap(catalog2.activeSession))?.first?.items.first?.positionTicks
-    XCTAssertEqual(loadedTicks, ticks)
-    XCTAssertEqual(cache.loadLibraries(session: session)?.map(\.id), ["lib-hit"])
+    let restored = try XCTUnwrap(catalog2.activeSession)
+    XCTAssertEqual(reopenedCache.loadHome(session: restored)?.first?.items.first?.positionTicks, ticks)
+    XCTAssertEqual(reopenedCache.loadLibraries(session: restored)?.map(\.id), ["lib-hit"])
   }
 
   // MARK: - Scope switch must not delete cache files
@@ -273,5 +274,133 @@ final class ServerScopeTests: XCTestCase {
     catalog.logout()
     XCTAssertNil(catalog.activeScope)
     XCTAssertNil(catalog.activeSession)
+  }
+
+  // MARK: - Equivalent spellings of one origin
+
+  /// Two spellings of one loopback origin, passed through `veleNormalizeBase` as at login.
+  private func makeEquivalentSessions(userId: String = "user-eq") throws -> (VeleSession, VeleSession) {
+    let explicitPort = veleNormalizeBase(try XCTUnwrap(URL(string: "HTTP://127.0.0.1:80/")))
+    let noPort = veleNormalizeBase(try XCTUnwrap(URL(string: "http://127.0.0.1")))
+    XCTAssertNotEqual(explicitPort, noPort)
+    let first = makeSession(serverId: "srv-eq", userId: userId, serverURL: explicitPort, token: "tok-1")
+    let second = makeSession(serverId: "srv-eq", userId: userId, serverURL: noPort, token: "tok-2")
+    XCTAssertEqual(VeleServerScope(session: first), VeleServerScope(session: second))
+    return (first, second)
+  }
+
+  func testEquivalentOriginReusesCacheAndLogoutLeavesNoFiles() throws {
+    let (suite, suiteName) = makeSuite()
+    defer { suite.removePersistentDomain(forName: suiteName) }
+    let (cache, root) = makeTempCache()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (first, second) = try makeEquivalentSessions()
+
+    let catalog = VeleServerCatalog(defaults: suite, cache: cache)
+    catalog.activate(session: first)
+    let firstActive = try XCTUnwrap(catalog.activeSession)
+    cache.saveHome([resumeRow(itemId: "item-eq", positionTicks: 77)], session: firstActive)
+    cache.saveLibraries([VeleItem(id: "lib-eq", name: "Lib", type: "CollectionFolder")], session: firstActive)
+
+    catalog.activate(session: second)
+    XCTAssertEqual(catalog.configuredScopes.count, 1)
+    let secondActive = try XCTUnwrap(catalog.activeSession)
+    XCTAssertEqual(secondActive.token, "tok-2")
+    XCTAssertEqual(cache.loadHome(session: secondActive)?.first?.items.first?.positionTicks, 77)
+    XCTAssertEqual(cache.loadLibraries(session: secondActive)?.map(\.id), ["lib-eq"])
+
+    let reopened = VeleServerCatalog(defaults: suite, cache: VeleCache(root: root))
+    XCTAssertEqual(reopened.activeSession, secondActive)
+
+    reopened.logout()
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+  }
+
+  func testLogoutAfterReopenClearsFilesWrittenUnderEitherSpelling() throws {
+    let (suite, suiteName) = makeSuite()
+    defer { suite.removePersistentDomain(forName: suiteName) }
+    let (cache, root) = makeTempCache()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (first, second) = try makeEquivalentSessions()
+    let (otherFirst, otherSecond) = try makeEquivalentSessions(userId: "user-eq-other")
+
+    let catalog = VeleServerCatalog(defaults: suite, cache: cache)
+    for session in [first, second, otherFirst, otherSecond] {
+      catalog.configure(session)
+      cache.saveHome([resumeRow(itemId: "item-raw", positionTicks: 5)], session: session)
+      cache.saveLibraries([VeleItem(id: "lib-raw", name: "Lib", type: "CollectionFolder")], session: session)
+    }
+
+    let reopened = VeleServerCatalog(defaults: suite, cache: cache)
+    XCTAssertTrue(reopened.activate(VeleServerScope(session: first)))
+    reopened.logout()
+    for session in [first, second] {
+      XCTAssertNil(cache.loadHome(session: session))
+      XCTAssertNil(cache.loadLibraries(session: session))
+    }
+    for session in [otherFirst, otherSecond] {
+      XCTAssertNotNil(cache.loadHome(session: session))
+      XCTAssertNotNil(cache.loadLibraries(session: session))
+    }
+
+    XCTAssertTrue(reopened.activate(VeleServerScope(session: otherFirst)))
+    reopened.logout()
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+  }
+
+  // MARK: - Stored credentials
+
+  func testLogoutDropsStoredTokenAndRequiresNewLogin() throws {
+    let (suite, suiteName) = makeSuite()
+    defer { suite.removePersistentDomain(forName: suiteName) }
+    let (cache, root) = makeTempCache()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let session = makeSession(
+      serverId: "srv-cred", userId: "user-cred", serverURL: "http://127.0.0.1:9601", token: "tok-secret")
+    let other = makeSession(
+      serverId: "srv-cred-other", userId: "user-cred", serverURL: "http://127.0.0.1:9602", token: "tok-other")
+    let scope = VeleServerScope(session: session)
+
+    let catalog = VeleServerCatalog(defaults: suite, cache: cache)
+    catalog.configure(other)
+    catalog.activate(session: session)
+    catalog.logout()
+
+    let stored = try XCTUnwrap(suite.data(forKey: veleServerCatalogSessionsKey))
+    XCTAssertFalse(String(decoding: stored, as: UTF8.self).contains("tok-secret"))
+
+    let reopened = VeleServerCatalog(defaults: suite, cache: cache)
+    for current in [catalog, reopened] {
+      XCTAssertEqual(current.session(for: scope)?.token, "")
+      XCTAssertFalse(current.activate(scope))
+      XCTAssertNil(current.activeScope)
+      XCTAssertNil(current.activeSession)
+      XCTAssertEqual(current.session(for: VeleServerScope(session: other))?.token, "tok-other")
+    }
+
+    reopened.activate(session: session)
+    XCTAssertEqual(reopened.activeSession, session)
+  }
+
+  func testConfigureActiveScopeUpdatesActiveSession() {
+    let (suite, suiteName) = makeSuite()
+    defer { suite.removePersistentDomain(forName: suiteName) }
+    let (cache, root) = makeTempCache()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    var session = makeSession(
+      serverId: "srv-re", userId: "user-re", serverURL: "http://127.0.0.1:9701", token: "tok-1")
+    let other = makeSession(serverId: "srv-re-other", userId: "user-re", serverURL: "http://127.0.0.1:9702")
+
+    let catalog = VeleServerCatalog(defaults: suite, cache: cache)
+    catalog.activate(session: session)
+    session.token = "tok-2"
+    catalog.configure(session)
+    XCTAssertEqual(catalog.activeSession?.token, "tok-2")
+    XCTAssertEqual(VeleServerCatalog(defaults: suite, cache: cache).activeSession, catalog.activeSession)
+
+    catalog.configure(other)
+    XCTAssertEqual(catalog.activeScope, VeleServerScope(session: session))
   }
 }

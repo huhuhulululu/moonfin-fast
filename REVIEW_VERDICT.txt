@@ -1,0 +1,21 @@
+VERDICT: REJECT
+NONCE: af0c0991c8dece54857ca879
+SHA: 2ae6f41aaad356c1e8dbf49cce286bf92ae07516
+BLOCK 1 - Sources/VeleCore/ServerScope.swift:62 and :90 - one scope can own several cache files; reuse misses and logout leaves data behind.
+  Invariant (goal): "重新切回某台服务器时，只能复用该服务器自己的缓存" and "登出后所有当前会话数据清空"; (task) logout clears "that scope's home and library cache files".
+  Cause: the scope uses the normalized origin, but VeleCache hashes the raw session.serverURL. The catalog stores and passes sessions with the raw URL, so equal scopes map to different files.
+  Reproducer (run): sessions A and B have the same serverId and userId. A's URL is LOCALHOST with explicit port 80 and B's is localhost with no port, both over http and both passed through veleNormalizeBase, as the client does at login. Their scopes are equal. Activate A, save home and libraries, activate B: configuredScopes.count is 1, but loadHome(activeSession) returns nil. After logout(), A's home and library files still load.
+  Fix direction: give sessions one canonical serverURL per scope in the catalog and use that session for all cache access; add an equivalent-origin test for reuse and logout. Cache.swift need not change.
+
+BLOCK 2 - Sources/VeleCore/ServerScope.swift:87-95 - logout keeps the logged-out session, including its token, in the UserDefaults suite. Task text narrows the goal here.
+  Invariant (goal): "登出后所有当前会话数据清空". The task text asks only to clear the "active in-memory session" plus cache files and the active scope.
+  Reproducer (run): activate a session with a placeholder token, call logout(), create a new catalog on the same suite. session(for: scope) still returns the token, and activate(scope) returns true with no new login. Under the task text this passes; under the goal it does not.
+  Fix direction: on logout drop the stored credentials for that scope; the server entry itself can stay configured without them.
+
+MAJOR - Sources/VeleCore/ServerScope.swift:59-65 - configure() for the already active scope replaces the stored session but not activeSession.
+  Reproducer (run): activate with token t1, then configure the same scope with token t2. activeSession.token is still t1, while a catalog restored from the suite would use t2.
+
+NOTE - ServerScope.swift:32-33 - activeScope and activeSession are written under the lock but read publicly without it, in a class marked @unchecked Sendable. By inspection this is a data race; not reproduced.
+NOTE - Tests/VeleCoreTests/ServerScopeTests.swift:195-197 - the reopen test creates a new VeleCache but loads through the old instance. VeleCache reads from disk each time, so this is a coverage gap only.
+
+Checks: ServerScopeTests, 8 executed, 0 failures (Linux, Swift 6.0.3). To build with that toolchain, the other core test files were left out of a scratch copy. Three separate probe tests produced the failures above. Hosted core-tests check succeeded; macos-build was still queued when checked. Full suite not rerun.

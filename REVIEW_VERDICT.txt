@@ -1,0 +1,6 @@
+VERDICT: REJECT
+NONCE: ff5b710a9a3a7d544a4b2365
+SHA: f111846a6d2ee5fe9dc5b874d402ab8a19e6895f
+Task text matches the original goal; no task-vs-goal BLOCK.
+Finding: Sources/Vele/Views/PlayerView.swift:447-448. Goal invariant: "after a skip backwards the reported stop position is the position where the user stopped, not the highest one seen." After a successful direct playback with resume 40s (positionTicks 400000000), left-arrow skips to film position 0, then close: stopPositionSeconds sees absolute 0 < 1 and restores 40. The user stopped at 0. testStopPositionReflectsBackwardSkipAndPreservesFailedStartProgress stops at 60 with originalPositionTicks nil, so it misses this.
+Notes: only the four allowed files changed. Hosted CI for this SHA succeeded, including VeleTests PlaybackWindow suites. This Linux review VM has no Swift toolchain and cannot run VeleTests. Size is about 2133 lines versus the ~780 estimate. While paused, rate selection does not update AVPlayer.defaultRate; built-in play relies on the timeControlStatus observer to apply the chosen rate. Direct playback still seeks only when resume is > 5s, as on BASE. The EVENT ready jump still seeks the port without updating the transport clock. LocalRemux skip remains clamped to the written range.

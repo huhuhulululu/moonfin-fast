@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 4d85357fb0c64018a2ad2405
+SHA: 2cf5d3bbef0be89603ea84854d2e1517fcdcd410
+Task text matches the original goal; no added, omitted, or changed requirement.
+Fault A is corrected: film length comes only from item runtimeTicks. PlayerView no longer observes AVPlayerItem.duration or uses a finite EVENT duration as length. Without runtime, arrow keys do nothing, position does not jump to 0, and the readout is PlaybackClock.displayText for an unknown length, including LocalRemux resume 600 with 30 written seconds and direct playback with a finite player-item duration.
+Fault B is corrected: after a skip the window holds the target until the latest seek completes (finished or not) or a time report is within one second of the target. A stale report of 60 after left from 60 to 50 leaves readout, last/highest position, progress, and stop position at 50. Older seek completions, close during the wait, unfinished seeks, a second skip from the first target, and rate sync during the wait are covered.
+Points 1-7 remain wired: initial rate through PlaybackRate, paused rate selection deferred until resume, production AVPlayer port, key-window arrows, LocalRemux offset and written-range clamp, stop position after a backward skip, and deferred rate delivery.
+Only the four allowed files changed versus base 0699dc98eb5409e249b06b82fc13da6d02784577. Hosted CI on this SHA succeeded: macos-build (swift build, VeleTests including PlaybackWindowTransportTests 25 and PlaybackWindowWiringTests 29) and core-tests (including PlaybackClock, PlaybackRate, PlaybackSeek).
+Notes: paused-rate selection still sends nothing, including defaultRate; built-in resume then applies the selected rate through the transport. The order of a real stream's time reports versus seek completion, and that picture and sound stay paused, remain hand checks as the task states.

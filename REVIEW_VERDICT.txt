@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 457c196775f8ca89341ce1dd
+SHA: 6b5e0c7b714f1644928743e8ed26a75e648f00a8
+Task text matches the original goal.
+The revision changes only the four allowed files and is parented on the stated base.
+PlaybackWindowTransport, AVPlayerPlaybackWindowPort, and PlayerView wire arrow skip, rate, readout, LocalRemux film positions, stop-after-backward-skip, and Point 7 rate retry as specified.
+The listed window-entry tests are present, including Point 7 cases with a stand-in that keeps rate 1 until a seekable range exists.
+Notes: this Linux host cannot run the macOS Verify commands; no command executed here failed. The two Mac hand checks named in the task remain unproven, as the task allows. LocalRemux skip clamping is a stated known limit.

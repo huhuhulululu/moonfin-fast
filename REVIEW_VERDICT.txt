@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: afca4e850475f8e6c9a08675
+SHA: 4fffd14ebabe4ba2114067fcdc91d8dfcd6bc133
+Task text and original goal match; no requirement was added, omitted, or changed.
+The four allowed files add PlaybackWindowTransport, AVPlayerPlaybackWindowPort, and PlayerView wiring for 10s arrow skips, 1x/1.5x/2x, elapsed/remaining readout, LocalRemux film positions, and stop-after-backward-skip. The three refused faults are corrected: refused initial rates become 1 and are not sent, non-finite start positions keep PlaybackClock text, and a paused rate change sends nothing until resume.
+NOTE: Hosted CI on 4fffd14 succeeded (macos-15 VeleTests 55 tests including 16 transport and 16 wiring; ubuntu core tests). This Linux review environment could compile VeleCore with swift build, but Vele/VeleTests are macOS-only, and swift test here failed compiling unrelated HomeSearchStateTests under Swift 6.0.3.
+NOTE: Selecting a rate while paused does not update AVPlayer.defaultRate. Built-in play can start at the previous defaultRate until the timeControlStatus observer writes the chosen rate. Tests assert the rate after that observer callback.
+NOTE: PlaybackWindowTransportTests start from transport methods. The ordered cases are also covered from the key handler, control actions, and observer callbacks in PlaybackWindowWiringTests.
+NOTE: The change is larger than the about-780-line estimate. Manual Mac checks named in the task remain unproven: paused audio/picture, and rate plus readout on an EVENT stream.

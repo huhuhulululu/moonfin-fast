@@ -57,6 +57,8 @@ final class PlaybackWindowController: ObservableObject {
     private(set) var isClosed = false
     private(set) var isKeyMonitorInstalled = false
     private(set) var hasActivePlayerObservers = false
+    /// The stop position that the stop report carries, set when a started playback is closed.
+    private(set) var lastStopReportPositionSeconds: Double?
 
     private var started = false
     private var remux: LocalRemux?
@@ -70,7 +72,11 @@ final class PlaybackWindowController: ObservableObject {
 
     private var reportOffset: Double = 0
     private var hasItemRuntime = false
-    private var didSeekSinceLastTimeReport = false
+    /// A skip was sent to the player and the player has not reported a position since.
+    private var skipAwaitsPlayerReport = false
+    /// Film position of the latest report of the player, and the highest one it ever reported.
+    private var lastPlayerPosition: Double?
+    private var highestPlayerPosition: Double?
     private var preferredRate: Double = 1.0
     private var preferredClockMode: PlaybackClockMode = .elapsed
     private var activeRequest: PlaybackRequest?
@@ -190,10 +196,11 @@ final class PlaybackWindowController: ObservableObject {
 
     func handlePlayerTimeReport(_ playerSeconds: Double) {
         guard !isClosed, let transport, playerSeconds.isFinite, playerSeconds >= 0 else { return }
-        if !transport.snapshot.paused {
-            didSeekSinceLastTimeReport = false
-        }
-        transport.reportPosition(reportOffset + playerSeconds)
+        let position = reportOffset + playerSeconds
+        skipAwaitsPlayerReport = false
+        lastPlayerPosition = position
+        highestPlayerPosition = max(highestPlayerPosition ?? position, position)
+        transport.reportPosition(position)
     }
 
     func handlePlayerTimeControlStatusChanged(isPaused: Bool, observedPlayerRate: Double? = nil) {
@@ -210,7 +217,9 @@ final class PlaybackWindowController: ObservableObject {
 
     func handlePlayerItemDurationChanged(_ durationSeconds: Double) {
         guard !isClosed, !hasItemRuntime, let transport else { return }
-        transport.updateDuration(durationSeconds)
+        guard durationSeconds.isFinite, durationSeconds > 0 else { return }
+        // LocalRemux 的流从续播点开始，播放器里的长度要加回续播点才是影片长度
+        transport.updateDuration(reportOffset + durationSeconds)
     }
 
     func configureSession(
@@ -227,7 +236,9 @@ final class PlaybackWindowController: ObservableObject {
         let sanitizedOffset = (offset.isFinite && offset > 0) ? offset : 0
         self.reportOffset = sanitizedOffset
         self.hasItemRuntime = (duration?.isFinite == true && (duration ?? 0) > 0)
-        self.didSeekSinceLastTimeReport = false
+        self.skipAwaitsPlayerReport = false
+        self.lastPlayerPosition = nil
+        self.highestPlayerPosition = nil
         self.isClosed = false
         self.port = port
 
@@ -392,9 +403,6 @@ final class PlaybackWindowController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.started, !self.isClosed, let req = self.activeRequest else { return }
                 let ct = self.player.currentTime().seconds
-                if ct.isFinite, ct >= 0 {
-                    self.handlePlayerTimeReport(ct)
-                }
                 let pos = self.progressReportPositionSeconds(currentPlayerTime: ct)
                 let paused = self.transport?.snapshot.paused ?? (self.player.timeControlStatus == .paused)
                 if let state = self.appState {
@@ -404,50 +412,34 @@ final class PlaybackWindowController: ObservableObject {
         }
     }
 
+    /// Where the user is now, as a position in the film.
     func progressReportPositionSeconds(currentPlayerTime: Double) -> Double {
-        if let transport {
-            if !transport.snapshot.paused,
-               !didSeekSinceLastTimeReport,
-               currentPlayerTime.isFinite,
-               currentPlayerTime >= 0 {
-                return reportOffset + currentPlayerTime
-            }
-            if transport.snapshot.position.isFinite {
-                return max(0, transport.snapshot.position)
-            }
+        // 刚跳转、播放器还没报告新位置：以跳转目标为准
+        if skipAwaitsPlayerReport, let position = transport?.snapshot.position, position.isFinite {
+            return max(0, position)
         }
-        let ct = (currentPlayerTime.isFinite && currentPlayerTime >= 0) ? currentPlayerTime : 0
-        return reportOffset + ct
+        if currentPlayerTime.isFinite, currentPlayerTime > 0 {
+            return reportOffset + currentPlayerTime
+        }
+        // sheet 被上层一起关掉时 currentTime 可能已归零，取播放器最后报告的位置
+        return lastPlayerPosition ?? reportOffset
     }
 
     func stopPositionSeconds(
         currentPlayerTime: Double,
         originalPositionTicks: Int64?
     ) -> Double {
-        var absolute: Double
-        if let transport {
-            if !transport.snapshot.paused,
-               !didSeekSinceLastTimeReport,
-               currentPlayerTime.isFinite,
-               currentPlayerTime > 0 {
-                absolute = reportOffset + currentPlayerTime
-            } else if transport.snapshot.position.isFinite {
-                absolute = max(0, transport.snapshot.position)
-            } else if currentPlayerTime.isFinite, currentPlayerTime >= 0 {
-                absolute = reportOffset + currentPlayerTime
-            } else {
-                absolute = reportOffset
+        let playerTime = (currentPlayerTime.isFinite && currentPlayerTime > 0) ? currentPlayerTime : 0
+        let highestSeen = max(reportOffset + playerTime, highestPlayerPosition ?? 0)
+        // 起播失败（播放器从没走到第 1 秒）时不要把续播点清成 0，保留原进度
+        guard highestSeen >= 1 else {
+            if let pt = originalPositionTicks, pt > 0 {
+                return Double(pt) / 10_000_000.0
             }
-        } else {
-            let ct = (currentPlayerTime.isFinite && currentPlayerTime >= 0) ? currentPlayerTime : 0
-            absolute = reportOffset + ct
+            return highestSeen
         }
-
-        // 起播失败（pos=0）时不要把续播点清成 0，保留原进度
-        if absolute < 1, let pt = originalPositionTicks, pt > 0 {
-            absolute = Double(pt) / 10_000_000.0
-        }
-        return absolute
+        // 起播成功后报告用户停下的位置，向后跳回开头也照报，不取见过的最高位置
+        return progressReportPositionSeconds(currentPlayerTime: currentPlayerTime)
     }
 
     func stop() {
@@ -465,6 +457,7 @@ final class PlaybackWindowController: ObservableObject {
         player.pause()
         remux?.stop()
         remux = nil
+        lastStopReportPositionSeconds = absolute
         if let req, let state {
             Task { await state.reportStopped(req, positionSeconds: absolute) }
         }
@@ -487,7 +480,7 @@ final class PlaybackWindowController: ObservableObject {
     private func handleSkipKey(_ key: PlaybackSkipKey, belongsToPlayerWindow: Bool) {
         guard !isClosed, let transport else { return }
         if transport.skipKey(key, belongsToPlayerWindow: belongsToPlayerWindow) {
-            didSeekSinceLastTimeReport = true
+            skipAwaitsPlayerReport = true
         }
     }
 

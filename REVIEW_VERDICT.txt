@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: ebab4e5543c582722843abe4
+SHA: 138b53b524b9845ac7b6160a7c307be44dd139c4
+Task text and original goal match; no added, omitted, or changed requirement.
+This revision keeps pull request 34 and corrects only the two point 9 stop-position faults. Rate check, early rate, and length source stay byte-identical to that pull request.
+Fault A: stopPositionSeconds returns a pending skip target before the failed-start check. Direct playback resumed at 60, left key to 50, no time report, close with player time 0: progress and stop are both 50.
+Fault B: once the latest seek ends, progress and stop use the real player time without waiting for a report. Unfinished skip at 60 to 50, player already at 85, close with no further report: both are 85. Unusable player time 0 or NaN with no later report still falls back to the skip target.
+Reached-skip is set only when the latest seek ends finished or a report within one second of the target ends the wait. Older seek completions and unfinished seeks do not set it. Failed-start still keeps old progress when no skip is pending and no skip target was reached.
+The three named present wiring tests were updated only where the old post-seek override is gone. The two ordered point 9 tests were added through the key event handler with a stand-in that holds the seek.
+macOS Verify: swift build passed; swift test --filter VeleTests.PlaybackWindow executed 57 tests, 0 failures; swift test --filter VeleCoreTests.Playback executed 38 tests, 0 failures. The named close and point 9 tests also passed.
+Notes: GitHub core-tests for this SHA succeeded. Hosted macos-build was still queued during review. Sound and picture staying paused, and the order of time reports versus seek end in a real stream, remain for hand check on a Mac.

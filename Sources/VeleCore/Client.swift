@@ -68,6 +68,40 @@ public final class VeleClient {
         return try JSONSerialization.jsonObject(with: data)
     }
 
+    /// 后续所有需要服务器明确确认结果的写入都通过此入口发送。
+    func confirmedWrite(_ method: String, _ path: String) async throws -> Any {
+        let endpointName = VeleDiagnostics.endpointName(forPath: path)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var recordedStatus = -1
+        defer {
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            diagnostics.recordEndpoint(name: endpointName, ms: max(0, elapsedMs), status: recordedStatus)
+        }
+
+        guard let endpoint = endpoint(path),
+              var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            throw VeleError.badURL(path)
+        }
+        components.query = nil
+        guard let url = components.url else { throw VeleError.badURL(path) }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue(veleAuthHeader(token: session.token, deviceId: deviceId), forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        // Linux 的 FoundationNetworking 在重定向时会从会话查找任务代理。
+        let writes = URLSession(configuration: http.configuration, delegate: ConfirmedWriteDelegate(), delegateQueue: nil)
+        defer { writes.finishTasksAndInvalidate() }
+        let (data, response) = try await writes.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+        recordedStatus = httpResponse.statusCode
+        guard (200..<300).contains(recordedStatus) else {
+            throw VeleError.http(recordedStatus, String(data: data.prefix(300), encoding: .utf8) ?? "")
+        }
+        if data.isEmpty { return [String: Any]() }
+        return try decodeConfirmedWrite(data)
+    }
+
     public static func publicInfo(
         baseURL: URL,
         deviceId: String? = nil,

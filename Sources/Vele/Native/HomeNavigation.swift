@@ -9,11 +9,12 @@ final class HomeSearchCoordinator: ObservableObject {
     @Published private(set) var searchState = HomeSearchState()
     @Published private(set) var searchResults: [VeleItem] = []
     @Published private(set) var isSearching = false
+    @Published var sidebar = HomeSidebarModel()
 
     private let customPerformSearch: SearchHandler?
     private weak var boundAppState: AppState?
     private var flow: HomeSearchFlow<VeleItem>?
-    private var sessionCancellable: AnyCancellable?
+    private var homeSubscription: AnyCancellable?
 
     init(performSearch: SearchHandler? = nil) {
         self.customPerformSearch = performSearch
@@ -21,14 +22,14 @@ final class HomeSearchCoordinator: ObservableObject {
 
     func bind(appState: AppState) {
         if boundAppState === appState, flow != nil {
-            if sessionCancellable == nil {
-                observeSession(of: appState)
+            if homeSubscription == nil {
+                observeHome(of: appState)
             }
             handleSessionChange(to: HomeSearchSessionKey(session: appState.session))
             return
         }
-        sessionCancellable?.cancel()
-        sessionCancellable = nil
+        homeSubscription?.cancel()
+        homeSubscription = nil
         flow?.cancelAll()
         boundAppState = appState
         let performSearch = self.customPerformSearch ?? { [weak appState] query in
@@ -55,27 +56,25 @@ final class HomeSearchCoordinator: ObservableObject {
                 await appState?.refresh()
             }
         )
-        observeSession(of: appState)
+        observeHome(of: appState)
     }
 
-    private func observeSession(of appState: AppState) {
-        sessionCancellable?.cancel()
-        sessionCancellable = appState.$session
-            .dropFirst()
-            .sink { [weak self] newSession in
-                self?.handleSessionChange(to: HomeSearchSessionKey(session: newSession))
+    private func observeHome(of appState: AppState) {
+        homeSubscription = appState.$session
+            .combineLatest(appState.$libraries, appState.$rows)
+            .sink { [weak self] session, libraries, rows in
+                self?.handleSessionChange(to: HomeSearchSessionKey(session: session))
+                self?.sidebar.update(session: session, libraries: libraries, rows: rows)
             }
     }
 
     func handleSessionChange(to sessionKey: HomeSearchSessionKey?) {
-        if flow?.syncSession(sessionKey) == true {
-            HomeWindowSearchFocus.endToolbarSearchInteraction()
-        }
+        flow?.syncSession(sessionKey)
     }
 
     func deactivate() {
-        sessionCancellable?.cancel()
-        sessionCancellable = nil
+        homeSubscription?.cancel()
+        homeSubscription = nil
         flow?.cancelAll()
     }
 
@@ -104,12 +103,10 @@ final class HomeSearchCoordinator: ObservableObject {
 
     func clearSearch() {
         _ = flow?.clear()
-        HomeWindowSearchFocus.endToolbarSearchInteraction()
     }
 
     func escapeSearch() {
         _ = flow?.escape()
-        HomeWindowSearchFocus.endToolbarSearchInteraction()
     }
 
     func refreshHome() {
@@ -133,10 +130,18 @@ final class HomeSearchCoordinator: ObservableObject {
 struct HomeNavigation<Content: View>: View {
     @ObservedObject var state: AppState
     @ObservedObject var coordinator: HomeSearchCoordinator
+    @Binding var homePosition: ScrollPosition
     @ViewBuilder let content: () -> Content
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
-        NavigationStack {
+        NavigationSplitView {
+            HomeSidebar(
+                model: coordinator.sidebar,
+                isShowingSearch: coordinator.searchState.isShowingSearch,
+                choose: choose
+            )
+        } detail: {
             content()
                 .navigationTitle("Vele")
                 .navigationSubtitle(state.session?.serverName ?? "")
@@ -155,15 +160,16 @@ struct HomeNavigation<Content: View>: View {
                         }
                     )
                 }
-        }
-        .searchable(
-            text: coordinator.queryBinding,
-            isPresented: coordinator.searchFocusedBinding,
-            placement: .toolbar,
-            prompt: "搜索电影 / 剧集"
-        )
-        .onSubmit(of: .search) {
-            coordinator.submitSearch()
+                .searchable(
+                    text: coordinator.queryBinding,
+                    isPresented: coordinator.searchFocusedBinding,
+                    placement: .toolbar,
+                    prompt: "搜索电影 / 剧集"
+                )
+                .searchFocused($searchFocused)
+                .onSubmit(of: .search) {
+                    coordinator.submitSearch()
+                }
         }
         .modifier(
             HomeCommandsModifier(
@@ -174,16 +180,36 @@ struct HomeNavigation<Content: View>: View {
             )
         )
         .onChange(of: coordinator.searchState.focusRevision) { _, _ in
-            HomeWindowSearchFocus.focusToolbarSearchField()
+            searchFocused = true
+        }
+        .onChange(of: coordinator.searchState.isSearchFocused) { _, focused in
+            if !focused { searchFocused = false }
         }
         .onChange(of: HomeSearchSessionKey(session: state.session)) { _, newSessionKey in
             coordinator.handleSessionChange(to: newSessionKey)
+            homePosition.scrollTo(edge: .top)
         }
         .onAppear {
             coordinator.bind(appState: state)
         }
         .onDisappear {
             coordinator.deactivate()
+        }
+    }
+
+    private func choose(_ destination: HomeSidebarModel.Destination) {
+        guard let action = coordinator.sidebar.choose(destination) else { return }
+        switch action {
+        case .focusSearch:
+            coordinator.focusSearch()
+            return
+        case .scrollToTop:
+            homePosition.scrollTo(edge: .top)
+        case .scrollToRow(let id):
+            homePosition.scrollTo(id: id, anchor: .top)
+        }
+        if coordinator.searchState.canHandleEscape {
+            coordinator.clearSearch()
         }
     }
 }

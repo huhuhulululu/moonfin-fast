@@ -5,9 +5,10 @@ import VeleCore
 struct HomeView: View {
     @EnvironmentObject var state: AppState
     @StateObject private var searchCoordinator = HomeSearchCoordinator()
+    @State private var homePosition = ScrollPosition(idType: String.self)
 
     var body: some View {
-        HomeNavigation(state: state, coordinator: searchCoordinator) {
+        HomeNavigation(state: state, coordinator: searchCoordinator, homePosition: $homePosition) {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor))
@@ -170,10 +171,13 @@ struct HomeView: View {
                     }
                     ForEach(state.rows) { row in
                         HomeRowView(row: row)
+                            .id(row.id)
                     }
                 }
-                .padding(.vertical, 20)
+                .scrollTargetLayout()
             }
+            .contentMargins(.vertical, 20, for: .scrollContent)
+            .scrollPosition($homePosition, anchor: .top)
         }
     }
 

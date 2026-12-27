@@ -45,9 +45,9 @@ private extension VeleServerScope {
 /// The catalog does not isolate cookies or requests between servers.
 ///
 /// `VeleCache` keys its files on the exact `serverURL` string, while a scope compares normalized
-/// origins. The catalog therefore pins one `serverURL` per scope: the first one configured. Read and
-/// write the cache with the session returned by `activeSession` or `session(for:)`, so every
-/// spelling of the same origin shares one set of files.
+/// origins. The catalog therefore pins one `serverURL` per scope: the first one configured. The
+/// caller uses the session returned by the catalog for requests and for the cache, never the one
+/// it passed in.
 public final class VeleServerCatalog: @unchecked Sendable {
     private struct Active {
         let scope: VeleServerScope
@@ -58,6 +58,7 @@ public final class VeleServerCatalog: @unchecked Sendable {
     // in this process and read the suite on each access, including reads from defaults observers.
     private static let lock = NSRecursiveLock()
     private static let importedLegacySessionKey = "vele.serverCatalog.importedLegacySession"
+    private static let sessionEntryPrefix = "\(veleServerCatalogSessionsKey)."
     private let defaults: UserDefaults
 
     public let cache: VeleCache
@@ -71,11 +72,7 @@ public final class VeleServerCatalog: @unchecked Sendable {
     }
 
     public var configuredScopes: [VeleServerScope] {
-        Self.lock.withLock {
-            storedScopes.sorted {
-                ($0.normalizedOrigin, $0.serverId, $0.userId) < ($1.normalizedOrigin, $1.serverId, $1.userId)
-            }
-        }
+        Self.lock.withLock { sortedScopes(scopesFromSessionEntries()) }
     }
 
     public init(defaults: UserDefaults, cache: VeleCache) {
@@ -107,7 +104,11 @@ public final class VeleServerCatalog: @unchecked Sendable {
     /// no token because it was logged out.
     @discardableResult
     public func activate(_ scope: VeleServerScope) -> Bool {
-        Self.lock.withLock { activateLocked(scope) }
+        Self.lock.withLock {
+            let activated = activateLocked(scope)
+            reconcileScopeIndexIfNeeded()
+            return activated
+        }
     }
 
     /// Configures the session and makes its scope active. A session without a token leaves no
@@ -148,30 +149,166 @@ public final class VeleServerCatalog: @unchecked Sendable {
 
             // The unhashed legacy home file has only server and user IDs. It cannot be assigned
             // to an origin and is never read. Logging out any scope with those IDs may delete it.
-            cache.clear(session: session)
-            for url in equivalentURLs(for: scope) {
-                session.serverURL = url
-                guard VeleServerScope(session: session) == scope else { continue }
-                cache.clear(session: session)
-            }
+            clearCacheSpellings(for: scope, baseSession: session)
             // Other accounts on this origin may still need these spellings for their own logout.
-            if !storedScopes.contains(where: { $0 != scope && $0.normalizedOrigin == scope.normalizedOrigin }) {
+            if !scopesFromSessionEntries().contains(where: { $0 != scope && $0.normalizedOrigin == scope.normalizedOrigin }) {
                 defaults.removeObject(forKey: scope.equivalentURLsKey)
             }
+            reconcileScopeIndexIfNeeded()
         }
     }
 
-    // Only the index of scopes is shared. Tokens live exclusively in individual session entries.
+    // MARK: - Address hygiene
+
+    /// Drops user info and query from a server address; path, port, fragment and trailing slashes stay.
+    static func addressForStorage(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return raw }
+
+        if var components = URLComponents(string: trimmed),
+           let scheme = components.scheme, !scheme.isEmpty {
+            components.user = nil
+            components.password = nil
+            components.query = nil
+            components.queryItems = nil
+            if let rebuilt = components.string, !rebuilt.isEmpty {
+                return rebuilt
+            }
+        }
+        return stripSensitiveAddressFallback(trimmed)
+    }
+
+    /// Strips credentials and query without re-encoding path or fragment bytes.
+    static func spellingForAliasTracking(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return raw }
+        return stripSensitiveAddressFallback(trimmed)
+    }
+
+    private static func stripSensitiveAddressFallback(_ trimmed: String) -> String {
+        let fragment: String?
+        let withoutFragment: String
+        if let fragmentIndex = trimmed.firstIndex(of: "#") {
+            withoutFragment = String(trimmed[..<fragmentIndex])
+            fragment = String(trimmed[fragmentIndex...])
+        } else {
+            withoutFragment = trimmed
+            fragment = nil
+        }
+
+        var base = withoutFragment
+        if let queryIndex = base.firstIndex(of: "?") {
+            base = String(base[..<queryIndex])
+        }
+        base = stripUserInfoFromAuthority(base)
+        if let fragment {
+            return base + fragment
+        }
+        return base
+    }
+
+    private static func stripUserInfoFromAuthority(_ value: String) -> String {
+        guard let schemeRange = value.range(of: "://") else { return value }
+        let prefix = value[..<schemeRange.upperBound]
+        let afterScheme = value[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        let remainder = afterScheme[authorityEnd...]
+        guard let atIndex = authority.lastIndex(of: "@") else { return value }
+        let hostPart = authority[authority.index(after: atIndex)...]
+        return String(prefix) + String(hostPart) + String(remainder)
+    }
+
+    private func prepareSession(_ session: VeleSession) -> (prepared: VeleSession, rawURL: String) {
+        let rawURL = session.serverURL
+        var prepared = session
+        prepared.serverURL = Self.addressForStorage(rawURL)
+        return (prepared, rawURL)
+    }
+
+    private func clearCacheForSensitiveSpelling(rawURL: String, template: VeleSession) {
+        let clean = Self.addressForStorage(rawURL)
+        guard !rawURL.utf8.elementsEqual(clean.utf8) else { return }
+        var spelling = template
+        spelling.serverURL = rawURL
+        cache.clear(session: spelling)
+    }
+
+    // MARK: - Scope discovery
+
+    private func sortedScopes(_ scopes: [VeleServerScope]) -> [VeleServerScope] {
+        scopes.sorted {
+            ($0.normalizedOrigin, $0.serverId, $0.userId) < ($1.normalizedOrigin, $1.serverId, $1.userId)
+        }
+    }
+
+    private func scopesFromSessionEntries() -> [VeleServerScope] {
+        let prefix = Self.sessionEntryPrefix
+        return defaults.dictionaryRepresentation().keys.compactMap { key in
+            guard key.hasPrefix(prefix) else { return nil }
+            guard let data = defaults.data(forKey: key),
+                  let session = try? JSONDecoder().decode(VeleSession.self, from: data) else { return nil }
+            return VeleServerScope(session: session)
+        }
+    }
+
     private var storedScopes: [VeleServerScope] {
         decode([VeleServerScope].self, forKey: veleServerCatalogSessionsKey) ?? []
     }
 
+    private func reconcileScopeIndexIfNeeded() {
+        let fromEntries = scopesFromSessionEntries()
+        let indexed = storedScopes
+        guard Set(fromEntries) != Set(indexed) else { return }
+        store(sortedScopes(fromEntries), forKey: veleServerCatalogSessionsKey)
+    }
+
     private func storedSession(for scope: VeleServerScope) -> VeleSession? {
+        guard var session = decode(VeleSession.self, forKey: scope.sessionKey) else { return nil }
+        session.serverURL = Self.addressForStorage(session.serverURL)
+        return session
+    }
+
+    private func rawStoredSession(for scope: VeleServerScope) -> VeleSession? {
         decode(VeleSession.self, forKey: scope.sessionKey)
     }
 
     private func equivalentURLs(for scope: VeleServerScope) -> [String] {
+        (decode([String].self, forKey: scope.equivalentURLsKey) ?? []).map(Self.spellingForAliasTracking)
+    }
+
+    private func equivalentURLsRaw(for scope: VeleServerScope) -> [String] {
         decode([String].self, forKey: scope.equivalentURLsKey) ?? []
+    }
+
+    private func storeCleanEquivalentURLs(_ urls: [String], for scope: VeleServerScope) {
+        var seen: [Array<UInt8>] = []
+        var clean: [String] = []
+        for url in urls {
+            let stripped = Self.spellingForAliasTracking(url)
+            let bytes = Array(stripped.utf8)
+            if seen.contains(where: { $0.elementsEqual(bytes) }) { continue }
+            seen.append(bytes)
+            clean.append(stripped)
+        }
+        store(clean, forKey: scope.equivalentURLsKey)
+    }
+
+    private func clearCacheSpellings(for scope: VeleServerScope, baseSession: VeleSession) {
+        var session = baseSession
+        cache.clear(session: session)
+        if let rawPinned = rawStoredSession(for: scope)?.serverURL,
+           !rawPinned.utf8.elementsEqual(session.serverURL.utf8) {
+            session.serverURL = rawPinned
+            cache.clear(session: session)
+            session.serverURL = baseSession.serverURL
+        }
+        for url in equivalentURLsRaw(for: scope) {
+            session.serverURL = url
+            guard VeleServerScope(session: session) == scope else { continue }
+            cache.clear(session: session)
+        }
+        session.serverURL = baseSession.serverURL
     }
 
     private var storedActiveScope: VeleServerScope? {
@@ -192,31 +329,32 @@ public final class VeleServerCatalog: @unchecked Sendable {
     }
 
     private func configureLocked(_ session: VeleSession, replaceExisting: Bool = true) -> VeleServerScope {
-        let scope = VeleServerScope(session: session)
-        guard let existing = storedSession(for: scope) else {
-            store(session, forKey: scope.sessionKey)
-            var scopes = storedScopes
-            if !scopes.contains(scope) {
-                scopes.append(scope)
-                store(scopes, forKey: veleServerCatalogSessionsKey)
-            }
+        let (prepared, rawIncomingURL) = prepareSession(session)
+        let scope = VeleServerScope(session: prepared)
+        clearCacheForSensitiveSpelling(rawURL: rawIncomingURL, template: prepared)
+
+        guard let existingRaw = rawStoredSession(for: scope) else {
+            store(prepared, forKey: scope.sessionKey)
+            reconcileScopeIndexIfNeeded()
             return scope
         }
 
-        // Cache filenames depend on the exact bytes, including canonically equivalent spellings.
-        let spelling = session.serverURL.utf8
-        if !existing.serverURL.utf8.elementsEqual(spelling) {
-            var aliases = equivalentURLs(for: scope)
-            if !aliases.contains(where: { $0.utf8.elementsEqual(spelling) }) {
-                aliases.append(session.serverURL)
-                store(aliases, forKey: scope.equivalentURLsKey)
-            }
+        let pinnedClean = Self.addressForStorage(existingRaw.serverURL)
+        let aliasSpelling = Self.spellingForAliasTracking(rawIncomingURL)
+        if !pinnedClean.utf8.elementsEqual(aliasSpelling.utf8) {
+            var aliases = equivalentURLsRaw(for: scope)
+            aliases.append(aliasSpelling)
+            storeCleanEquivalentURLs(aliases, for: scope)
+        } else {
+            storeCleanEquivalentURLs(equivalentURLsRaw(for: scope), for: scope)
         }
+
         if replaceExisting {
-            var stored = session
-            stored.serverURL = existing.serverURL
+            var stored = prepared
+            stored.serverURL = pinnedClean
             store(stored, forKey: scope.sessionKey)
         }
+        reconcileScopeIndexIfNeeded()
         return scope
     }
 

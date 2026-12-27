@@ -20,15 +20,47 @@ final class AppState: ObservableObject {
     @Published var refreshMs: Int = -1
     private(set) var refreshFailures: [String] = []
 
+    typealias LoginHandler = @Sendable (URL, String, String) async throws -> VeleSession
+    typealias ClientFactory = (URL, VeleSession) -> VeleClient
+
     let launchUptime = ProcessInfo.processInfo.systemUptime
     var client: VeleClient?
-    private let homeController = VeleHomeController(cache: VeleCache.shared)
+    private let defaults: UserDefaults
+    private let cache: VeleCache
+    private let homeController: VeleHomeController
+    private let loginHandler: LoginHandler
+    private let clientFactory: ClientFactory
     private var homeState = VeleHomeState()
     private var snapshotTask: Task<Void, Never>?
     private var refreshStartUptime: TimeInterval?
+    private var accountGeneration: UInt64 = 0
+    private var loginGeneration: UInt64 = 0
 
-    init() {
+    convenience init() {
         veleMigrateLegacyDefaults()
+        self.init(
+            defaults: .standard,
+            cache: .shared,
+            restoreStoredSession: true
+        )
+    }
+
+    init(
+        defaults: UserDefaults,
+        cache: VeleCache,
+        restoreStoredSession: Bool = false,
+        loginHandler: @escaping LoginHandler = { url, username, password in
+            try await VeleClient.login(baseURL: url, username: username, password: password)
+        },
+        clientFactory: @escaping ClientFactory = { url, session in
+            VeleClient(baseURL: url, session: session)
+        }
+    ) {
+        self.defaults = defaults
+        self.cache = cache
+        self.homeController = VeleHomeController(cache: cache)
+        self.loginHandler = loginHandler
+        self.clientFactory = clientFactory
         let stream = homeController.snapshots()
         snapshotTask = Task { [weak self] in
             for await snapshot in stream {
@@ -36,10 +68,11 @@ final class AppState: ObservableObject {
                 self.applySnapshot(snapshot)
             }
         }
-        if let data = UserDefaults.standard.data(forKey: veleSessionKey),
+        if restoreStoredSession,
+           let data = defaults.data(forKey: veleSessionKey),
            let s = try? JSONDecoder().decode(VeleSession.self, from: data),
            let url = URL(string: s.serverURL) {
-            let c = VeleClient(baseURL: url, session: s)
+            let c = clientFactory(url, s)
             session = s
             client = c
             refreshStartUptime = ProcessInfo.processInfo.systemUptime
@@ -53,15 +86,28 @@ final class AppState: ObservableObject {
     }
 
     func login(server: String, username: String, password: String) async throws {
+        loginGeneration &+= 1
+        let attemptGeneration = loginGeneration
+
         var s = server.trimmingCharacters(in: .whitespacesAndNewlines)
         if !s.contains("://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
         guard let url = URL(string: s) else { throw VeleError.badURL(s) }
-        let newSession = try await VeleClient.login(baseURL: url, username: username, password: password)
-        if let data = try? JSONEncoder().encode(newSession) {
-            UserDefaults.standard.set(data, forKey: veleSessionKey)
+
+        let newSession: VeleSession
+        do {
+            newSession = try await loginHandler(url, username, password)
+        } catch {
+            guard attemptGeneration == loginGeneration else { return }
+            throw error
         }
-        let newClient = VeleClient(baseURL: url, session: newSession)
+        guard attemptGeneration == loginGeneration else { return }
+
+        if let data = try? JSONEncoder().encode(newSession) {
+            defaults.set(data, forKey: veleSessionKey)
+        }
+        let newClient = clientFactory(url, newSession)
+        accountGeneration &+= 1
         session = newSession
         client = newClient
         homeState.resetForSessionChange()
@@ -78,12 +124,14 @@ final class AppState: ObservableObject {
     }
 
     func logout() {
+        loginGeneration &+= 1
+        accountGeneration &+= 1
         let previousSession = session
         homeController.logout(clearCache: true)
         if let previousSession {
-            VeleCache.shared.clear(session: previousSession)
+            cache.clear(session: previousSession)
         }
-        UserDefaults.standard.removeObject(forKey: veleSessionKey)
+        defaults.removeObject(forKey: veleSessionKey)
         session = nil
         client = nil
         homeState.resetForSessionChange()
@@ -163,7 +211,8 @@ final class AppState: ObservableObject {
     }
 
     func startPlayback(_ item: VeleItem) async {
-        guard let client = self.client else { return }
+        guard let client = self.client, let capturedSession = self.session else { return }
+        let capturedGeneration = accountGeneration
         let playSessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         var mediaSourceId = item.id
         var container = item.container ?? ""
@@ -176,6 +225,11 @@ final class AppState: ObservableObject {
             if let c = first["Container"] as? String { container = c }
             transcodingURL = first["TranscodingUrl"] as? String
             if let sp = first["SupportsDirectPlay"] as? Bool { supportsDirectPlay = sp }
+        }
+        guard accountGeneration == capturedGeneration,
+              self.client === client,
+              self.session == capturedSession else {
+            return
         }
         guard let url = client.playbackURL(
             itemId: item.id,
@@ -199,7 +253,8 @@ final class AppState: ObservableObject {
                 url: direct,
                 mediaSourceId: mediaSourceId,
                 playSessionId: playSessionId,
-                localRemux: true
+                localRemux: true,
+                client: client
             )
             return
         }
@@ -208,12 +263,13 @@ final class AppState: ObservableObject {
             url: url,
             mediaSourceId: mediaSourceId,
             playSessionId: playSessionId,
-            localRemux: false
+            localRemux: false,
+            client: client
         )
     }
 
     func reportStart(_ req: PlaybackRequest, positionSeconds: Double) async {
-        guard let client = self.client else { return }
+        guard let client = req.client else { return }
         let ticks = Int64(max(0, positionSeconds) * 10_000_000)
         await client.reportStart(
             itemId: req.item.id,
@@ -224,7 +280,7 @@ final class AppState: ObservableObject {
     }
 
     func reportProgress(_ req: PlaybackRequest, positionSeconds: Double, isPaused: Bool) async {
-        guard let client = self.client else { return }
+        guard let client = req.client else { return }
         let ticks = Int64(max(0, positionSeconds) * 10_000_000)
         await client.reportProgress(
             itemId: req.item.id,
@@ -236,7 +292,7 @@ final class AppState: ObservableObject {
     }
 
     func reportStopped(_ req: PlaybackRequest, positionSeconds: Double) async {
-        guard let client = self.client else { return }
+        guard let client = req.client else { return }
         let ticks = Int64(max(0, positionSeconds) * 10_000_000)
         await client.reportStopped(
             itemId: req.item.id,

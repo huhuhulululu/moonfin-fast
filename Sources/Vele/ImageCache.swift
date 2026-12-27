@@ -34,21 +34,39 @@ final class ImageCache: @unchecked Sendable {
     private let http: URLSession?
     private let diagnostics: VeleDiagnostics
 
-    private convenience init() {
-        let imagesDir = VeleCache.shared.root.appendingPathComponent("images", isDirectory: true)
-        let cfg = URLSessionConfiguration.default
+    static func makeSessionConfiguration(from base: URLSessionConfiguration? = nil) -> URLSessionConfiguration {
+        let cfg = (base?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.ephemeral
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.timeoutIntervalForRequest = 15
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
-        let session = URLSession(configuration: cfg)
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        return cfg
+    }
+
+    private convenience init() {
+        let imagesDir = VeleCache.shared.root.appendingPathComponent("images", isDirectory: true)
+        self.init(directory: imagesDir, diagnostics: .shared, configuration: nil)
+    }
+
+    convenience init(
+        directory: URL,
+        diagnostics: VeleDiagnostics = .shared,
+        negativeTTL: TimeInterval = 15,
+        configuration: URLSessionConfiguration? = nil
+    ) {
+        let session = URLSession(configuration: Self.makeSessionConfiguration(from: configuration))
         self.init(
-            directory: imagesDir,
-            diagnostics: .shared,
+            directory: directory,
+            diagnostics: diagnostics,
+            negativeTTL: negativeTTL,
             http: session,
             dataLoader: { url in
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 15
+                req.httpShouldHandleCookies = false
                 let (data, resp) = try await session.data(for: req)
                 try Task.checkCancellation()
                 guard let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode) else {
@@ -57,6 +75,10 @@ final class ImageCache: @unchecked Sendable {
                 return data
             }
         )
+    }
+
+    deinit {
+        http?.finishTasksAndInvalidate()
     }
 
     convenience init(

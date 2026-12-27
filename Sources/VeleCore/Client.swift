@@ -10,23 +10,63 @@ public final class VeleClient {
     private let http: URLSession
     private let diagnostics: VeleDiagnostics
 
-    public init(
+    public convenience init(
         baseURL: URL,
         session: VeleSession,
         deviceId: String? = nil,
         diagnostics: VeleDiagnostics = .shared
     ) {
+        self.init(
+            baseURL: baseURL,
+            session: session,
+            deviceId: deviceId,
+            diagnostics: diagnostics,
+            configuration: nil
+        )
+    }
+
+    init(
+        baseURL: URL,
+        session: VeleSession,
+        deviceId: String? = nil,
+        diagnostics: VeleDiagnostics = .shared,
+        configuration: URLSessionConfiguration?
+    ) {
         self.baseURL = baseURL
         self.session = session
         self.deviceId = deviceId
         self.diagnostics = diagnostics
-        let cfg = URLSessionConfiguration.default
+        let cfg = Self.makeSessionConfiguration(from: configuration)
+        // Linux 的 FoundationNetworking 在重定向时会从会话查找任务代理。
+        self.http = URLSession(
+            configuration: cfg,
+            delegate: WriteRedirectDelegate(allowGETRedirects: true),
+            delegateQueue: nil
+        )
+    }
+
+    deinit {
+        http.finishTasksAndInvalidate()
+    }
+
+    static func makeSessionConfiguration(from base: URLSessionConfiguration? = nil) -> URLSessionConfiguration {
+        let cfg: URLSessionConfiguration
+        if let base, let copied = base.copy() as? URLSessionConfiguration {
+            cfg = copied
+            let fresh = URLSessionConfiguration.ephemeral
+            cfg.httpCookieStorage = fresh.httpCookieStorage
+            cfg.urlCredentialStorage = fresh.urlCredentialStorage
+        } else {
+            cfg = URLSessionConfiguration.ephemeral
+        }
+        cfg.httpShouldSetCookies = true
+        cfg.httpCookieAcceptPolicy = .always
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.timeoutIntervalForRequest = 8
         cfg.timeoutIntervalForResource = 30
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
-        self.http = URLSession(configuration: cfg)
+        return cfg
     }
 
     public func endpoint(_ path: String, query: [String: String] = [:]) -> URL? {
@@ -58,12 +98,26 @@ public final class VeleClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (data, resp) = try await http.data(for: req)
-        guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+        let isGET = method.uppercased() == "GET"
+        let data: Data
+        let httpResp: HTTPURLResponse
+        let finalURL: URL
+        if isGET {
+            let (rawData, resp) = try await http.data(for: req)
+            guard let parsedResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+            data = rawData
+            httpResp = parsedResp
+            finalURL = parsedResp.url ?? url
+        } else {
+            (data, httpResp, finalURL) = try await performWriteRequest(req, using: http)
+        }
         let statusCode = httpResp.statusCode
         guard (200..<300).contains(statusCode) else {
             recordedStatus = statusCode
-            throw VeleError.http(statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
+            let message = isGET
+                ? (String(data: data.prefix(300), encoding: .utf8) ?? "")
+                : writeHTTPErrorMessage(for: finalURL, response: httpResp, bodyData: data)
+            throw VeleError.http(statusCode, message)
         }
         if data.isEmpty {
             recordedStatus = statusCode
@@ -95,15 +149,27 @@ public final class VeleClient {
         request.setValue(veleAuthHeader(token: session.token, deviceId: deviceId), forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        // Linux 的 FoundationNetworking 在重定向时会从会话查找任务代理。
-        let writes = URLSession(configuration: http.configuration, delegate: ConfirmedWriteDelegate(), delegateQueue: nil)
-        defer { writes.finishTasksAndInvalidate() }
-        let (data, response) = try await writes.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+        let data: Data
+        let httpResponse: HTTPURLResponse
+        let finalURL: URL
+        if method.uppercased() == "GET" {
+            let writes = URLSession(
+                configuration: http.configuration,
+                delegate: WriteRedirectDelegate(allowGETRedirects: false),
+                delegateQueue: nil
+            )
+            defer { writes.finishTasksAndInvalidate() }
+            (data, httpResponse, finalURL) = try await performWriteRequest(request, using: writes)
+        } else {
+            (data, httpResponse, finalURL) = try await performWriteRequest(request, using: http)
+        }
         let statusCode = httpResponse.statusCode
         guard (200..<300).contains(statusCode) else {
             recordedStatus = statusCode
-            throw VeleError.http(statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
+            throw VeleError.http(
+                statusCode,
+                writeHTTPErrorMessage(for: finalURL, response: httpResponse, bodyData: data)
+            )
         }
         if data.isEmpty {
             recordedStatus = statusCode
@@ -119,6 +185,20 @@ public final class VeleClient {
         deviceId: String? = nil,
         diagnostics: VeleDiagnostics = .shared
     ) async throws -> [String: Any] {
+        try await publicInfo(
+            baseURL: baseURL,
+            deviceId: deviceId,
+            diagnostics: diagnostics,
+            configuration: nil
+        )
+    }
+
+    static func publicInfo(
+        baseURL: URL,
+        deviceId: String? = nil,
+        diagnostics: VeleDiagnostics = .shared,
+        configuration: URLSessionConfiguration?
+    ) async throws -> [String: Any] {
         let startedAt = ProcessInfo.processInfo.systemUptime
         var recordedStatus = -1
         defer {
@@ -133,7 +213,10 @@ public final class VeleClient {
         guard let url = comp.url else { throw VeleError.badURL(baseURL.absoluteString) }
         var req = URLRequest(url: url)
         req.setValue(veleAuthHeader(token: nil, deviceId: deviceId), forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+
+        let infoSession = URLSession(configuration: makeSessionConfiguration(from: configuration))
+        defer { infoSession.finishTasksAndInvalidate() }
+        let (data, resp) = try await infoSession.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse else {
             throw VeleError.http(-1, "")
         }
@@ -162,6 +245,24 @@ public final class VeleClient {
         deviceId: String? = nil,
         diagnostics: VeleDiagnostics = .shared
     ) async throws -> VeleSession {
+        try await login(
+            baseURL: baseURL,
+            username: username,
+            password: password,
+            deviceId: deviceId,
+            diagnostics: diagnostics,
+            configuration: nil
+        )
+    }
+
+    static func login(
+        baseURL: URL,
+        username: String,
+        password: String,
+        deviceId: String? = nil,
+        diagnostics: VeleDiagnostics = .shared,
+        configuration: URLSessionConfiguration?
+    ) async throws -> VeleSession {
         let startedAt = ProcessInfo.processInfo.systemUptime
         var recordedStatus = -1
         var loginRecorded = false
@@ -186,12 +287,21 @@ public final class VeleClient {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(veleAuthHeader(token: nil, deviceId: deviceId), forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["Username": username, "Pw": password])
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+
+        let loginSession = URLSession(
+            configuration: makeSessionConfiguration(from: configuration),
+            delegate: WriteRedirectDelegate(allowGETRedirects: false),
+            delegateQueue: nil
+        )
+        defer { loginSession.finishTasksAndInvalidate() }
+        let (data, httpResp, finalURL) = try await performWriteRequest(req, using: loginSession)
         let statusCode = httpResp.statusCode
         guard (200..<300).contains(statusCode) else {
             recordedStatus = statusCode
-            throw VeleError.http(statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
+            throw VeleError.http(
+                statusCode,
+                writeHTTPErrorMessage(for: finalURL, response: httpResp, bodyData: data)
+            )
         }
         guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = j["AccessToken"] as? String,
@@ -205,7 +315,12 @@ public final class VeleClient {
         recordLogin()
 
         var serverName = baseURL.host ?? baseURL.absoluteString
-        if let info = try? await publicInfo(baseURL: baseURL, deviceId: deviceId, diagnostics: diagnostics),
+        if let info = try? await publicInfo(
+            baseURL: baseURL,
+            deviceId: deviceId,
+            diagnostics: diagnostics,
+            configuration: configuration
+        ),
            let n = info["ServerName"] as? String, !n.isEmpty {
             serverName = n
         }

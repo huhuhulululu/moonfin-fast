@@ -1,0 +1,13 @@
+VERDICT: APPROVE
+NONCE: 6422e56d99afad4cc96dec1f
+SHA: 57af8aa5296fc459a11380b91bb364ef567ed8f1
+Task text matches the original goal.
+Only Sources/VeleCore/ServerScope.swift and Tests/VeleCoreTests/ServerScopeTests.swift were added on 9e9aa19835ec8d2e57dbaaecbf204ab45d39b2c1.
+Each server session is stored under its own key. Catalogs re-read the suite under a process-wide lock, so one catalog does not write a stale whole list over another catalog's servers.
+Logout clears the stored token. Another catalog cannot restore that token by changing a different server, activating the logged-out scope, or using an older catalog instance. A new session with a token can.
+Equivalent address spellings added by different catalogs are kept and cleared on logout. Logout of one origin leaves the session, token, and cache files of another origin with the same server id and user id, including a port-only difference.
+importLegacySession counts once per suite, ignores missing, damaged, or tokenless data, keeps a session already stored for that server, and reads or writes nothing outside the suite.
+Pull request 31 tests remain unchanged. Added tests cover two catalogs, concurrent writes, logout versus another catalog, origin isolation, spelling aliases, and legacy import.
+swift build --target VeleCore passed. swift test --filter VeleCoreTests.ServerScope passed with 23 tests and 0 failures.
+Note: the import comment says the caller passes the old value at app start and does not use the words later order.
+Note: the configured-scope index is still one list rewritten after a re-read; tokens live in the per-scope session keys.

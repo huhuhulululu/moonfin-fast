@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 568d347b29b85086cbdf7786
+SHA: b9a05a6da57f009473b3c4281d78a84869bb025e
+Task text matches the original goal. The revision only changes Tests/VeleCoreTests/HomeLoaderTests.swift.
+Helper allSnapshotsDeliveredSoFar logs out with clearCache false, waits with waitForDeliveryCount for that generation, and returns snapshots without the end mark.
+testA3, both testA4 cases, testDefaultConcurrency6, testF2 manual refresh, and all three testE4 allSnapshots reads use the helper. Remaining allSnapshots reads are mid-refresh counts or follow a delivery-count wait.
+currentSnapshot is read before the helper. Cache reads after logout(clearCache: false) still see the same cache.
+Verify: swift test --filter VeleCoreTests.HomeLoaderTests passed (22 tests).
+A 30ms collector delay made the base testE4 fail on empty snapshot lists; the revised testE4 and HomeLoaderTests still passed. The delay was not committed.

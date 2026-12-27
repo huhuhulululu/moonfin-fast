@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: 46a49bcf1fe60c4c51402d7b
+SHA: 9406052ff7bfde14b0fdb7f883dd996cb45e667e
+Task text matches the original goal; no added, omitted, or changed requirement.
+The revision keeps PR 8 tagged fallbacks, treats empty or whitespace-only tags and item ids as missing at every fallback level, and returns no address when every level is blank.
+RemoteImage has loading, image, and placeholder states. Placeholder is used for a missing address and for a failed load of the present address. Address changes drop the old image or failure, and a late answer for an old address is ignored. A failed load does not request the next fallback and does not retry by itself. Reappearance asks the loader again; ImageCache and ImageRequestCoordinator are unchanged, so the 15 second negative TTL still applies.
+Placeholder symbol and title are one accessibility element labeled with the title. MediaCard hides RemoteImage from accessibility because the card title is already read.
+PR 8 ImageURLs tests remain. Added tests cover blank tags and ids at each fallback level, including all levels blank. RemoteImage tests use an injected loader for no address, success, failure, address change during load, late old answers, and a second appearance after failure. Production still loads through ImageCache.shared.
+Allowed files only. No host names, tokens, or account ids in the change.
+Verify on this Linux reviewer with Swift 6.4.3: swift build succeeded for VeleCore; python3 -B Tests/run_core_tests.py --filter VeleCoreTests.ImageURLs passed 14 tests; VeleCoreUnitTests.testImageURLSelection passed. swift test --filter VeleTests.RemoteImage reported no matching tests because VeleTests is macOS-only here. RemoteImage.swift was not compiled on Linux.
+Notes: RemoteImage tests assert model phase rather than the rendered placeholder or accessibility tree. EpisodeRowView and DetailView still expose the placeholder while also showing the title; the hide rule is applied on MediaCard. Tests create an offscreen NSWindow and touch NSApplication.shared. The diff is larger than the about-900-line size estimate. nonBlank also trims surrounding whitespace on otherwise non-blank tags and ids.

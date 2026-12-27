@@ -35,6 +35,18 @@ final class HomeLoaderTests: XCTestCase {
         return (VeleCache(root: root), root)
     }
 
+    /// Collect every snapshot the controller has emitted so far by flushing the collector stream.
+    /// Uses a sentinel `logout(clearCache: false)` and waits for that generation to arrive.
+    private func allSnapshotsDeliveredSoFar(
+        controller: VeleHomeController,
+        collector: SnapshotCollector
+    ) async throws -> [VeleHomeSnapshot] {
+        let endMark = controller.logout(clearCache: false)
+        let endGeneration = endMark.generation
+        _ = try await collector.waitForDeliveryCount(generation: endGeneration, targetCount: 1)
+        return await collector.allSnapshots().filter { $0.generation != endGeneration }
+    }
+
     // MARK: - A1: Cached rows delivered immediately before any stubbed response completes
 
     func testA1_CachedRowsDeliveredBeforeAnyStubbedResponseCompletes() async throws {
@@ -240,7 +252,7 @@ final class HomeLoaderTests: XCTestCase {
 
         // Verify EVERY emitted snapshot maintained canonical server order.
         let canonicalRank = Dictionary(uniqueKeysWithValues: expectedIds.enumerated().map { ($1, $0) })
-        let allSnapshots = await collector.allSnapshots()
+        let allSnapshots = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
         for snap in allSnapshots {
             let ranks = snap.rows.compactMap { canonicalRank[$0.id] }
             XCTAssertEqual(ranks.count, snap.rows.count, "Unexpected row id in \(snap.rows.map(\.id))")
@@ -335,8 +347,13 @@ final class HomeLoaderTests: XCTestCase {
 
         await controller.waitForCurrentRefresh()
 
+        let finalSnapshot = controller.currentSnapshot()
+        XCTAssertEqual(finalSnapshot.rows.map(\.id), ["resume", "nextup", "latest-lib-b"])
+        XCTAssertEqual(finalSnapshot.rows.flatMap { $0.items.map(\.id) }, ["fresh-b-resume", "fresh-b-nextup", "fresh-b-latest"])
+
         // Check every snapshot since switching to session B contains zero stale A rows.
-        let postSwitchSnapshots = await collector.allSnapshots().filter { $0.generation >= genB }
+        let postSwitchSnapshots = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
+            .filter { $0.generation >= genB }
         XCTAssertFalse(postSwitchSnapshots.isEmpty)
         for snap in postSwitchSnapshots {
             XCTAssertEqual(snap.session, sessionB)
@@ -344,10 +361,6 @@ final class HomeLoaderTests: XCTestCase {
             XCTAssertFalse(itemIds.contains(where: { $0.hasPrefix("stale-a-") }), "Leaked stale item: \(itemIds)")
             XCTAssertFalse(snap.rows.contains(where: { $0.id == "latest-lib-a" }))
         }
-
-        let finalSnapshot = controller.currentSnapshot()
-        XCTAssertEqual(finalSnapshot.rows.map(\.id), ["resume", "nextup", "latest-lib-b"])
-        XCTAssertEqual(finalSnapshot.rows.flatMap { $0.items.map(\.id) }, ["fresh-b-resume", "fresh-b-nextup", "fresh-b-latest"])
 
         // Check session B cache has only session B data, and session A cache was not written after switch.
         let cachedB = cache.loadHome(session: sessionB)
@@ -424,9 +437,9 @@ final class HomeLoaderTests: XCTestCase {
 
         // Deterministically wait for all 4 old stub calls to return after release.
         try await finishedStubs.wait()
-        await Task.yield()
 
-        let postLogout = await collector.allSnapshots().filter { $0.generation >= loggedOut.generation }
+        let postLogout = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
+            .filter { $0.generation >= loggedOut.generation }
         XCTAssertFalse(postLogout.isEmpty)
         for snap in postLogout {
             XCTAssertNil(snap.session)
@@ -705,7 +718,7 @@ final class HomeLoaderTests: XCTestCase {
 
         // Every emitted snapshot must preserve canonical server order.
         let canonicalRank = Dictionary(uniqueKeysWithValues: expectedAll.enumerated().map { ($1, $0) })
-        let allSnapshots = await collector.allSnapshots()
+        let allSnapshots = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
         for snap in allSnapshots {
             let ranks = snap.rows.compactMap { canonicalRank[$0.id] }
             XCTAssertEqual(ranks.count, snap.rows.count, "Unexpected row id in \(snap.rows.map(\.id))")
@@ -1281,14 +1294,15 @@ final class HomeLoaderTests: XCTestCase {
         await refreshLatestGate.release(.success([makeItem(id: "l2")]))
         await controller.waitForCurrentRefresh()
 
-        for snap in await collector.allSnapshots() {
-            state.applySnapshot(snap, isCurrentGeneration: controller.isCurrentGeneration(snap.generation))
+        let finalSnap = controller.currentSnapshot()
+        let finishedGeneration = finalSnap.generation
+        let manualRefreshSnapshots = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
+        for snap in manualRefreshSnapshots {
+            state.applySnapshot(snap, isCurrentGeneration: snap.generation == finishedGeneration)
             XCTAssertEqual(state.otherError, "无法构造播放地址", "Manual refresh snapshots and finish must not clear unrelated error")
             XCTAssertEqual(state.errorText, "无法构造播放地址")
         }
-
-        let finalSnap = controller.currentSnapshot()
-        state.applySnapshot(finalSnap, isCurrentGeneration: controller.isCurrentGeneration(finalSnap.generation))
+        state.applySnapshot(finalSnap, isCurrentGeneration: true)
         XCTAssertFalse(state.isLoading)
         XCTAssertEqual(state.otherError, "无法构造播放地址")
         XCTAssertEqual(state.errorText, "无法构造播放地址")
@@ -1863,16 +1877,17 @@ final class HomeLoaderTests: XCTestCase {
         await gen1Latest.release(.failure(staleFailure))
         await gen1Views.release(.failure(staleFailure))
         try await gen1Done.wait()
-        await Task.yield()
 
-        let gen2Snapshots = await collector.allSnapshots().filter { $0.generation >= gen2 }
+        let afterGen2 = controller.currentSnapshot()
+        XCTAssertNil(afterGen2.errorMessage)
+        XCTAssertEqual(afterGen2.rows.flatMap { $0.items.map(\.id) }, ["gen2-r1", "gen2-l1"])
+
+        let gen2Snapshots = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
+            .filter { $0.generation >= gen2 }
         XCTAssertFalse(gen2Snapshots.isEmpty)
         for snap in gen2Snapshots {
             XCTAssertNil(snap.errorMessage, "Superseded generation failure must not write error into current state")
         }
-        let afterGen2 = controller.currentSnapshot()
-        XCTAssertNil(afterGen2.errorMessage)
-        XCTAssertEqual(afterGen2.rows.flatMap { $0.items.map(\.id) }, ["gen2-r1", "gen2-l1"])
 
         // Part 2: Old session views failure after account switch.
         let oldSessionViews = AsyncGate<[VeleItem]>()
@@ -1931,18 +1946,19 @@ final class HomeLoaderTests: XCTestCase {
         await oldSessionLatest.release(.failure(staleFailure))
         await oldSessionViews.release(.failure(staleFailure))
         try await oldSessionDone.wait()
-        await Task.yield()
 
-        let genBSnapshots = await collector.allSnapshots().filter { $0.generation >= genB }
+        let afterSwitch = controller.currentSnapshot()
+        XCTAssertEqual(afterSwitch.session, sessionB)
+        XCTAssertNil(afterSwitch.errorMessage)
+        XCTAssertEqual(afterSwitch.rows.flatMap { $0.items.map(\.id) }, ["b-r1", "b-l1"])
+
+        let genBSnapshots = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
+            .filter { $0.generation >= genB }
         XCTAssertFalse(genBSnapshots.isEmpty)
         for snap in genBSnapshots {
             XCTAssertEqual(snap.session, sessionB)
             XCTAssertNil(snap.errorMessage, "Old session views failure must not write error into active session")
         }
-        let afterSwitch = controller.currentSnapshot()
-        XCTAssertEqual(afterSwitch.session, sessionB)
-        XCTAssertNil(afterSwitch.errorMessage)
-        XCTAssertEqual(afterSwitch.rows.flatMap { $0.items.map(\.id) }, ["b-r1", "b-l1"])
 
         // Part 3: Old session views failure after logout.
         let preLogoutViews = AsyncGate<[VeleItem]>()
@@ -1965,15 +1981,16 @@ final class HomeLoaderTests: XCTestCase {
         let loggedOut = controller.logout(clearCache: true)
         await preLogoutViews.release(.failure(staleFailure))
         try await preLogoutDone.wait()
-        await Task.yield()
 
-        let postLogoutSnapshots = await collector.allSnapshots().filter { $0.generation >= loggedOut.generation }
+        let afterLogout = controller.currentSnapshot()
+        let postLogoutSnapshots = try await allSnapshotsDeliveredSoFar(controller: controller, collector: collector)
+            .filter { $0.generation >= loggedOut.generation }
         XCTAssertFalse(postLogoutSnapshots.isEmpty)
         for snap in postLogoutSnapshots {
             XCTAssertNil(snap.session)
             XCTAssertNil(snap.errorMessage, "Post-logout views failure must not write error")
         }
-        XCTAssertNil(controller.currentSnapshot().errorMessage)
+        XCTAssertNil(afterLogout.errorMessage)
     }
 
     func testE5_ControlsColdViewsFailureAndNormalRefresh() async throws {

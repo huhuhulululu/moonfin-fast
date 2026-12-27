@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 35012844150423d8619814d8
+SHA: 7dc0c18c20132172fef6ef9ba79430efeb121937
+Task text and original goal match; no requirement was added, omitted, or changed.
+The revision stays in the allowed files. Signed-in windows use NavigationSplitView with a system sidebar, per-window marks and scroll targets, and HomeSidebarModel holds entry order, disabled libraries, and the mark. LoginView uses system colours and no forced appearance.
+Linux: nice -n 15 swift build passed; nice -n 15 swift test --filter VeleCoreTests.HomeSidebarModel passed (6 tests). Hosted core-tests CI also passed those model tests.
+Note: this Linux host cannot run the Vele app tests. The filters VeleTests.HomeSidebar, VeleTests.HomeWindowSearch, and VeleTests.HomeKeyEventHandler reported no matching cases. The macos-build CI job for this SHA was cancelled before a runner started, so the window tests were not executed here.
+Note: no pull request exists for workro/2a65ffcf89816f87-1-impl, so the hand-check list (keyboard, VoiceOver, resize layout logs) could not be read from PR text.
+Note: HomeNavigation now focuses search with SwiftUI searchFocused and no longer calls HomeWindowSearchFocus. No hosted test presses Command-F or Command-R while the sidebar is first responder. Accessibility labels are set on the entries; no test reads them.
+Note: RootView.swift was allowed and left unchanged; the 720 by 520 minimum size remains on RootView.

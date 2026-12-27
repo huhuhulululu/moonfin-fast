@@ -8,11 +8,18 @@ public final class VeleClient {
     public let session: VeleSession
     private let deviceId: String?
     private let http: URLSession
+    private let diagnostics: VeleDiagnostics
 
-    public init(baseURL: URL, session: VeleSession, deviceId: String? = nil) {
+    public init(
+        baseURL: URL,
+        session: VeleSession,
+        deviceId: String? = nil,
+        diagnostics: VeleDiagnostics = .shared
+    ) {
         self.baseURL = baseURL
         self.session = session
         self.deviceId = deviceId
+        self.diagnostics = diagnostics
         let cfg = URLSessionConfiguration.default
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.timeoutIntervalForRequest = 8
@@ -34,6 +41,14 @@ public final class VeleClient {
     }
 
     public func request(_ method: String, _ path: String, query: [String: String] = [:], body: [String: Any]? = nil) async throws -> Any {
+        let endpointName = VeleDiagnostics.endpointName(forPath: path)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var recordedStatus = -1
+        defer {
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            diagnostics.recordEndpoint(name: endpointName, ms: max(0, elapsedMs), status: recordedStatus)
+        }
+
         guard let url = endpoint(path, query: query) else { throw VeleError.badURL(path) }
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -45,6 +60,7 @@ public final class VeleClient {
         }
         let (data, resp) = try await http.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+        recordedStatus = httpResp.statusCode
         guard (200..<300).contains(httpResp.statusCode) else {
             throw VeleError.http(httpResp.statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
         }
@@ -52,7 +68,18 @@ public final class VeleClient {
         return try JSONSerialization.jsonObject(with: data)
     }
 
-    public static func publicInfo(baseURL: URL, deviceId: String? = nil) async throws -> [String: Any] {
+    public static func publicInfo(
+        baseURL: URL,
+        deviceId: String? = nil,
+        diagnostics: VeleDiagnostics = .shared
+    ) async throws -> [String: Any] {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var recordedStatus = -1
+        defer {
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            diagnostics.recordEndpoint(name: "public_info", ms: max(0, elapsedMs), status: recordedStatus)
+        }
+
         guard var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw VeleError.badURL(baseURL.absoluteString) }
         var p = comp.path
         if p.hasSuffix("/") { p.removeLast() }
@@ -61,6 +88,9 @@ public final class VeleClient {
         var req = URLRequest(url: url)
         req.setValue(veleAuthHeader(token: nil, deviceId: deviceId), forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
+        if let httpResp = resp as? HTTPURLResponse {
+            recordedStatus = httpResp.statusCode
+        }
         guard let httpResp = resp as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode) else {
             throw VeleError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "")
         }
@@ -68,8 +98,25 @@ public final class VeleClient {
     }
 
     public static func login(
-        baseURL: URL, username: String, password: String, deviceId: String? = nil
+        baseURL: URL,
+        username: String,
+        password: String,
+        deviceId: String? = nil,
+        diagnostics: VeleDiagnostics = .shared
     ) async throws -> VeleSession {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var recordedStatus = -1
+        var loginRecorded = false
+        let recordLogin: () -> Void = {
+            guard !loginRecorded else { return }
+            loginRecorded = true
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            diagnostics.recordEndpoint(name: "login", ms: max(0, elapsedMs), status: recordedStatus)
+        }
+        defer {
+            recordLogin()
+        }
+
         guard var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { throw VeleError.badURL(baseURL.absoluteString) }
         var p = comp.path
         if p.hasSuffix("/") { p.removeLast() }
@@ -83,6 +130,7 @@ public final class VeleClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: ["Username": username, "Pw": password])
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
+        recordedStatus = httpResp.statusCode
         guard (200..<300).contains(httpResp.statusCode) else {
             throw VeleError.http(httpResp.statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
         }
@@ -94,8 +142,10 @@ public final class VeleClient {
         }
         let userName = (user["Name"] as? String) ?? username
         let serverId = (j["ServerId"] as? String) ?? ""
+        recordLogin()
+
         var serverName = baseURL.host ?? baseURL.absoluteString
-        if let info = try? await publicInfo(baseURL: baseURL, deviceId: deviceId),
+        if let info = try? await publicInfo(baseURL: baseURL, deviceId: deviceId, diagnostics: diagnostics),
            let n = info["ServerName"] as? String, !n.isEmpty {
             serverName = n
         }

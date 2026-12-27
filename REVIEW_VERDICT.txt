@@ -1,0 +1,7 @@
+VERDICT: APPROVE
+NONCE: e011065c8e699e856be1aab4
+SHA: 3e1234da52e3327d74a7d0687daa323b942168b1
+Task text and original goal are identical.
+The revision splits sidebar Search selection from activation: arrow keys only mark Search, Return or Space focuses the search field, click and accessibility press still open search, the mark ends on another choice, clear, Escape, or session change, and Command-F does not mark Search. Allowed files only; PR 46 remainder is intact.
+NOTE: the first macOS run of swift test --filter VeleTests.HomeSidebar failed once in unchanged testContentTabShiftTabReturnAndSpaceWorkWithKeyboardAlone at HomeSidebarTests.swift:377. Isolated re-runs, later filter runs, and hosted CI all passed. The same SwiftUI publishing warning appears on PR 46. This does not show a violation caused by this revision.
+NOTE: unshown-window tests cover mouse click and accessibility press through pressSidebar, and the commit message names that gap.

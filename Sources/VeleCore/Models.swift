@@ -137,6 +137,9 @@ public struct VeleItem: Codable, Identifiable, Hashable, Sendable {
     public var thumbTag: String?
     public var parentThumbItemId: String?
     public var parentThumbTag: String?
+    public var seriesPrimaryImageTag: String?
+    public var parentBackdropItemId: String?
+    public var parentBackdropTag: String?
     public var communityRating: Double?
     public var container: String?
 
@@ -160,6 +163,9 @@ public struct VeleItem: Codable, Identifiable, Hashable, Sendable {
         thumbTag: String? = nil,
         parentThumbItemId: String? = nil,
         parentThumbTag: String? = nil,
+        seriesPrimaryImageTag: String? = nil,
+        parentBackdropItemId: String? = nil,
+        parentBackdropTag: String? = nil,
         communityRating: Double? = nil,
         container: String? = nil
     ) {
@@ -182,6 +188,9 @@ public struct VeleItem: Codable, Identifiable, Hashable, Sendable {
         self.thumbTag = thumbTag
         self.parentThumbItemId = parentThumbItemId
         self.parentThumbTag = parentThumbTag
+        self.seriesPrimaryImageTag = seriesPrimaryImageTag
+        self.parentBackdropItemId = parentBackdropItemId
+        self.parentBackdropTag = parentBackdropTag
         self.communityRating = communityRating
         self.container = container
     }
@@ -209,6 +218,9 @@ public struct VeleItem: Codable, Identifiable, Hashable, Sendable {
         self.thumbTag = tags?["Thumb"] as? String
         self.parentThumbItemId = json["ParentThumbItemId"] as? String
         self.parentThumbTag = json["ParentThumbImageTag"] as? String
+        self.seriesPrimaryImageTag = json["SeriesPrimaryImageTag"] as? String
+        self.parentBackdropItemId = json["ParentBackdropItemId"] as? String
+        self.parentBackdropTag = (json["ParentBackdropImageTags"] as? [Any])?.first as? String
         self.communityRating = (json["CommunityRating"] as? NSNumber)?.doubleValue
         self.container = json["Container"] as? String
     }

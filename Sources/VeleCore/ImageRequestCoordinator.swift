@@ -4,12 +4,19 @@ import FoundationNetworking
 #endif
 
 public struct ImageRequestKey: Hashable, Sendable {
+    internal struct NegativeCacheKey: Hashable, Sendable {
+        let canonicalURLString: String
+        let version: String?
+        let sessionScope: String?
+    }
+
     public let url: URL
     public let maxPixel: Int
     public let version: String?
     public let sessionScope: String?
     public let canonicalURLString: String
     public let storageKey: String
+    internal let negativeCacheKey: NegativeCacheKey
 
     public init(
         url: URL,
@@ -22,10 +29,16 @@ public struct ImageRequestKey: Hashable, Sendable {
         self.version = version
         self.sessionScope = sessionScope
         let canonical = Self.canonicalizeURL(url)
+        let negativeCanonical = Self.canonicalizeURL(url, strippingSizeQueryItems: true)
         self.canonicalURLString = canonical
         self.storageKey = Self.makeStorageKey(
             canonicalURL: canonical,
             maxPixel: maxPixel,
+            version: version,
+            sessionScope: sessionScope
+        )
+        self.negativeCacheKey = NegativeCacheKey(
+            canonicalURLString: negativeCanonical,
             version: version,
             sessionScope: sessionScope
         )
@@ -45,7 +58,10 @@ public struct ImageRequestKey: Hashable, Sendable {
         hasher.combine(sessionScope)
     }
 
-    private static func canonicalizeURL(_ url: URL) -> String {
+    private static func canonicalizeURL(
+        _ url: URL,
+        strippingSizeQueryItems: Bool = false
+    ) -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return url.absoluteString
         }
@@ -55,12 +71,29 @@ public struct ImageRequestKey: Hashable, Sendable {
         if let host = components.host {
             components.host = host.lowercased()
         }
-        if let items = components.queryItems, items.count > 1 {
-            components.queryItems = items.sorted { lhs, rhs in
-                if lhs.name != rhs.name {
-                    return lhs.name < rhs.name
+        if var items = components.queryItems {
+            if strippingSizeQueryItems {
+                items.removeAll { $0.name == "maxWidth" || $0.name == "maxHeight" }
+                if items.isEmpty {
+                    components.queryItems = nil
+                } else {
+                    if items.count > 1 {
+                        items.sort { lhs, rhs in
+                            if lhs.name != rhs.name {
+                                return lhs.name < rhs.name
+                            }
+                            return (lhs.value ?? "") < (rhs.value ?? "")
+                        }
+                    }
+                    components.queryItems = items
                 }
-                return (lhs.value ?? "") < (rhs.value ?? "")
+            } else if items.count > 1 {
+                components.queryItems = items.sorted { lhs, rhs in
+                    if lhs.name != rhs.name {
+                        return lhs.name < rhs.name
+                    }
+                    return (lhs.value ?? "") < (rhs.value ?? "")
+                }
             }
         }
         return components.url?.absoluteString ?? url.absoluteString
@@ -121,7 +154,7 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
     private let onWaitersChanged: (@Sendable (ImageRequestKey, Int) -> Void)?
 
     private var inFlight: [ImageRequestKey: InFlightEntry] = [:]
-    private var negativeEntries: [ImageRequestKey: NegativeEntry] = [:]
+    private var negativeEntries: [ImageRequestKey.NegativeCacheKey: NegativeEntry] = [:]
     private var nextID: UInt64 = 1
     private var nextSequence: UInt64 = 1
 
@@ -221,13 +254,14 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
             }
 
             let now = clock()
-            if let neg = negativeEntries[key] {
+            let negativeKey = key.negativeCacheKey
+            if let neg = negativeEntries[negativeKey] {
                 if now >= neg.recordedAt && now < neg.expiresAt {
                     waiter.phase = .finished
                     immediateError = neg.error
                     return
                 }
-                negativeEntries.removeValue(forKey: key)
+                negativeEntries.removeValue(forKey: negativeKey)
             }
 
             if let existing = inFlight[key] {
@@ -310,10 +344,10 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
 
             switch result {
             case .success:
-                negativeEntries.removeValue(forKey: key)
+                negativeEntries.removeValue(forKey: key.negativeCacheKey)
             case .failure(let error):
                 if !Self.isCancellationError(error) && !Task.isCancelled {
-                    recordNegativeEntryLocked(for: key, error: error, now: clock())
+                    recordNegativeEntryLocked(for: key.negativeCacheKey, error: error, now: clock())
                 }
             }
         }
@@ -323,7 +357,11 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
         }
     }
 
-    private func recordNegativeEntryLocked(for key: ImageRequestKey, error: Error, now: TimeInterval) {
+    private func recordNegativeEntryLocked(
+        for negativeKey: ImageRequestKey.NegativeCacheKey,
+        error: Error,
+        now: TimeInterval
+    ) {
         guard negativeTTL > 0, maxNegativeEntries > 0 else { return }
 
         negativeEntries = negativeEntries.filter { _, entry in
@@ -339,7 +377,7 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
             sequence: seq
         )
 
-        if negativeEntries[key] == nil, negativeEntries.count >= maxNegativeEntries {
+        if negativeEntries[negativeKey] == nil, negativeEntries.count >= maxNegativeEntries {
             if let oldestKey = negativeEntries.min(by: { lhs, rhs in
                 if lhs.value.expiresAt != rhs.value.expiresAt {
                     return lhs.value.expiresAt < rhs.value.expiresAt
@@ -350,7 +388,7 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
             }
         }
 
-        negativeEntries[key] = entry
+        negativeEntries[negativeKey] = entry
     }
 
     private static func isCancellationError(_ error: Error) -> Bool {

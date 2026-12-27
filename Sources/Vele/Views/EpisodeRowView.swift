@@ -7,7 +7,12 @@ struct EpisodeRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            RemoteImage(url: state.cardImageURL(for: item), maxPixel: 220)
+            RemoteImage(
+                url: state.cardImageURL(for: item),
+                maxPixel: 220,
+                placeholderTitle: item.name,
+                placeholderSystemImage: RemoteImage.symbolName(for: item.type)
+            )
                 .frame(width: 120, height: 68)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 4) {

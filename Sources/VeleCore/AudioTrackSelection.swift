@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Reading and preferred-language selection for internal audio tracks of a media source.
@@ -36,49 +37,19 @@ public enum AudioTrackSelection {
             return []
         }
 
-        struct RawEntry {
-            let streamIndex: Int
-            let originalOrder: Int
-            let languageTag: String?
-            let isDefault: Bool
-        }
-
-        var entries: [RawEntry] = []
+        var entries: [(streamIndex: Int, languageTag: String?, isDefault: Bool)] = []
         entries.reserveCapacity(rawStreams.count)
-
-        for (order, raw) in rawStreams.enumerated() {
-            guard let stream = raw as? [String: Any] else {
+        for case let stream as [String: Any] in rawStreams {
+            guard stream["Type"] as? String == "Audio",
+                  !boolFlag(stream["IsExternal"]),
+                  let streamIndex = nonNegativeWholeNumber(stream["Index"]) else {
                 continue
             }
-            guard (stream["Type"] as? String) == "Audio" else {
-                continue
-            }
-            if boolFlag(stream["IsExternal"]) {
-                continue
-            }
-            guard let streamIndex = nonNegativeWholeNumber(stream["Index"]) else {
-                continue
-            }
-
-            let languageTag = stream["Language"] as? String
-            let isDefault = boolFlag(stream["IsDefault"])
-            entries.append(
-                RawEntry(
-                    streamIndex: streamIndex,
-                    originalOrder: order,
-                    languageTag: languageTag,
-                    isDefault: isDefault
-                )
-            )
+            entries.append((streamIndex, stream["Language"] as? String, boolFlag(stream["IsDefault"])))
         }
 
-        entries.sort { lhs, rhs in
-            if lhs.streamIndex != rhs.streamIndex {
-                return lhs.streamIndex < rhs.streamIndex
-            }
-            return lhs.originalOrder < rhs.originalOrder
-        }
-
+        // Swift's stable sort preserves source order for duplicate indices.
+        entries.sort { $0.streamIndex < $1.streamIndex }
         return entries.enumerated().map { position, entry in
             Track(
                 streamIndex: entry.streamIndex,
@@ -99,123 +70,39 @@ public enum AudioTrackSelection {
         preferredLanguageTag: String?,
         tracks: [Track]
     ) -> Track? {
-        guard !tracks.isEmpty else {
-            return nil
-        }
-
-        if let preferredLanguageTag,
-           let preferred = LanguageTag(preferredLanguageTag) {
-            var bestLevel: LanguageTag.MatchLevel?
-            var firstAtBestLevel: Track?
-            var defaultAtBestLevel: Track?
-
+        var best: (track: Track, level: LanguageTag.MatchLevel)?
+        if let preferred = preferredLanguageTag.flatMap(LanguageTag.init) {
             for track in tracks {
-                guard let rawTag = track.languageTag,
-                      let trackTag = LanguageTag(rawTag),
+                guard let trackTag = track.languageTag.flatMap(LanguageTag.init),
                       let level = preferred.matchLevel(against: trackTag) else {
                     continue
                 }
-                if let currentBest = bestLevel {
-                    if level > currentBest {
-                        bestLevel = level
-                        firstAtBestLevel = track
-                        defaultAtBestLevel = track.isDefault ? track : nil
-                    } else if level == currentBest, defaultAtBestLevel == nil, track.isDefault {
-                        defaultAtBestLevel = track
+                if let best {
+                    let winsTie = level == best.level && track.isDefault && !best.track.isDefault
+                    guard level > best.level || winsTie else {
+                        continue
                     }
-                } else {
-                    bestLevel = level
-                    firstAtBestLevel = track
-                    defaultAtBestLevel = track.isDefault ? track : nil
                 }
-            }
-
-            if let chosen = defaultAtBestLevel ?? firstAtBestLevel {
-                return chosen
+                best = (track, level)
             }
         }
-
-        return tracks.first(where: { $0.isDefault }) ?? tracks.first
+        return best?.track ?? tracks.first(where: \.isDefault) ?? tracks.first
     }
 
-    private static func isBoolean(_ value: Any) -> Bool {
-        #if canImport(ObjectiveC)
-        if let number = value as? NSNumber {
-            return CFGetTypeID(number) == CFBooleanGetTypeID()
-        }
-        return value is Bool
-        #else
-        if value is Bool {
-            return true
-        }
-        if let number = value as? NSNumber {
-            return String(cString: number.objCType) == "B"
-        }
-        return false
-        #endif
-    }
-
+    // JSONSerialization bridges booleans and numbers to NSNumber. A cast to Bool
+    // also succeeds for numeric 0 and 1, so check the underlying type first.
     private static func boolFlag(_ raw: Any?) -> Bool {
-        guard let value = raw, isBoolean(value) else {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
             return false
         }
-        if let bool = value as? Bool {
-            return bool
-        }
-        if let number = value as? NSNumber {
-            return number.boolValue
-        }
-        return false
+        return number.boolValue
     }
 
     private static func nonNegativeWholeNumber(_ raw: Any?) -> Int? {
-        guard let value = raw, !isBoolean(value) else {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let index = Int(exactly: number), index >= 0 else {
             return nil
         }
-
-        let parsed: Int?
-        switch value {
-        case let v as Int:
-            parsed = v
-        case let v as Int64:
-            parsed = Int(exactly: v)
-        case let v as Int32:
-            parsed = Int(exactly: v)
-        case let v as Int16:
-            parsed = Int(exactly: v)
-        case let v as Int8:
-            parsed = Int(exactly: v)
-        case let v as UInt:
-            parsed = Int(exactly: v)
-        case let v as UInt64:
-            parsed = Int(exactly: v)
-        case let v as UInt32:
-            parsed = Int(exactly: v)
-        case let v as UInt16:
-            parsed = Int(exactly: v)
-        case let v as UInt8:
-            parsed = Int(exactly: v)
-        case let v as Double:
-            parsed = Int(exactly: v)
-        case let v as Float:
-            parsed = Int(exactly: v)
-        case let number as NSNumber:
-            let objCType = String(cString: number.objCType)
-            switch objCType {
-            case "f", "d":
-                parsed = Int(exactly: number.doubleValue)
-            case "Q":
-                parsed = Int(exactly: number.uint64Value)
-            default:
-                parsed = Int(exactly: number.int64Value)
-            }
-        default:
-            parsed = nil
-        }
-
-        guard let result = parsed, result >= 0 else {
-            return nil
-        }
-        return result
+        return index
     }
 }

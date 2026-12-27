@@ -65,6 +65,45 @@ final class AudioTrackSelectionTests: XCTestCase {
         ])
     }
 
+    func testJSONZeroAndOneAreValidIndicesAndNumericFlagsAreIgnored() throws {
+        let json = """
+        {
+          "MediaStreams": [
+            {"Type": "Audio", "Index": 1, "Language": "jpn"},
+            {"Type": "Audio", "Index": 0, "Language": "eng"},
+            {"Type": "Audio", "Index": 4, "IsDefault": 1},
+            {"Type": "Audio", "Index": 5, "IsExternal": 1, "IsDefault": true}
+          ]
+        }
+        """
+        let object = try JSONSerialization.jsonObject(with: Data(json.utf8))
+        let mediaSource = try XCTUnwrap(object as? [String: Any])
+        let tracks = AudioTrackSelection.audioTracks(fromMediaSource: mediaSource)
+
+        XCTAssertEqual(tracks, [
+            Track(streamIndex: 0, audioPosition: 0, languageTag: "eng", isDefault: false),
+            Track(streamIndex: 1, audioPosition: 1, languageTag: "jpn", isDefault: false),
+            Track(streamIndex: 4, audioPosition: 2, languageTag: nil, isDefault: false),
+            Track(streamIndex: 5, audioPosition: 3, languageTag: nil, isDefault: true),
+        ])
+        XCTAssertEqual(AudioTrackSelection.selectedTrack(preferredLanguageTag: nil, tracks: tracks)?.streamIndex, 5)
+    }
+
+    func testWholeNumberIndicesKeepPrecisionAndSourceOrderForTies() {
+        let streams: [[String: Any]] = [
+            ["Type": "Audio", "Index": Int.max],
+            ["Type": "Audio", "Index": UInt64.max],
+            ["Type": "Audio", "Index": Int8(1), "Language": "eng"],
+            ["Type": "Audio", "Index": Float(1), "Language": "jpn"],
+        ]
+        let tracks = AudioTrackSelection.audioTracks(fromMediaSource: ["MediaStreams": streams])
+        XCTAssertEqual(tracks, [
+            Track(streamIndex: 1, audioPosition: 0, languageTag: "eng", isDefault: false),
+            Track(streamIndex: 1, audioPosition: 1, languageTag: "jpn", isDefault: false),
+            Track(streamIndex: Int.max, audioPosition: 2, languageTag: nil, isDefault: false),
+        ])
+    }
+
     func testMissingOrBrokenMediaStreamsYieldsEmptyList() {
         XCTAssertEqual(AudioTrackSelection.audioTracks(fromMediaSource: [:]), [])
         XCTAssertEqual(AudioTrackSelection.audioTracks(fromMediaSource: ["MediaStreams": NSNull()]), [])
@@ -133,6 +172,10 @@ final class AudioTrackSelectionTests: XCTestCase {
         XCTAssertEqual(
             AudioTrackSelection.selectedTrack(preferredLanguageTag: "zh-Hans", tracks: [twFirst, hkDefault]),
             hkDefault
+        )
+        XCTAssertEqual(
+            AudioTrackSelection.selectedTrack(preferredLanguageTag: "zh-Hans", tracks: [frDefault, twFirst]),
+            twFirst
         )
     }
 

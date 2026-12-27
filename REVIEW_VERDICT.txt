@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: a296d8664eca76acaa6f23be
+SHA: b0a99a28f2b013810349e61b24486a69b6889431
+Task text and original goal match; no goal departure.
+Linux verify: swift build; ServerIsolation, ConfirmedWrite, Diagnostics, FavoriteAction, PlayedAction, HomeLoader; VeleClientTests, ImageURLsTests, VeleCoreUnitTests. All passed.
+Note: this Linux host ran 0 cases for VeleTests.ServerSwitch because VeleTests is macOS-only. Those tests were reviewed in source.
+Note: the diff is about 2092 inserted lines against an estimate of about 750. Size is approximate.
+Note: PlaybackRequest adds an optional client field with a default so existing initializers still compile.
+Note: the implementation commit message has no trailers.

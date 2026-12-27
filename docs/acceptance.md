@@ -14,7 +14,7 @@ Vele uses a side-by-side deployment and gated promotion workflow so new builds a
 Vele --selftest <out.json> [--snapshot <out.png>] [--selftest-timeout <seconds>]
 ```
 
-- `--selftest <out.json>`: Launch normally, wait until the home refresh finishes, write JSON v1 to `<out.json>`, and exit `0`. Exits non-zero on timeout (`1`), when no window is visible on screen (`2`), or when snapshot rendering fails (`3`).
+- `--selftest <out.json>`: Launch normally, wait until the home refresh finishes, write JSON v1 to `<out.json>`, and exit `0`. Exits non-zero on timeout or failed home refresh (`1`, still writing the report when refresh failed), when no window is visible on screen (`2`), or when snapshot rendering fails (`3`).
 - `--snapshot <out.png>`: Render the key window content view to PNG via `bitmapImageRepForCachingDisplay(in:)` (no Screen Recording permission required).
 - `--selftest-timeout <seconds>`: Timeout in seconds (default `40`).
 
@@ -43,24 +43,31 @@ Selftest output contains only generic operational metrics and never includes ser
 | `window.height` | integer | Window height in points (`0` if not visible). |
 | `timing.firstPaintMs` | integer | Milliseconds from launch to first non-empty home content paint (`-1` if not painted). |
 | `timing.refreshMs` | integer | Milliseconds from refresh start to home refresh completion (`-1` if not finished). |
-| `timing.endpoints` | array | Latest up to `500` recorded `VeleClient` calls (`request`, `publicInfo`, `login`) in chronological order as `{ "name", "ms", "status" }`. `name` is a fixed generic category (`public_info`, `login`, `views`, `resume`, `nextup`, `latest`, `items`, `item`, `seasons`, `episodes`, `playback_info`, `playing_start`, `playing_progress`, `playing_stopped`, or `other`), `ms` is elapsed duration in milliseconds, and `status` is the HTTP status code or `-1` when no HTTP response arrived. |
+| `timing.endpoints` | array | Latest up to `500` recorded `VeleClient` calls (`request`, `confirmedWrite`, `publicInfo`, `login`) in chronological order as `{ "name", "ms", "status" }`. `name` is a fixed generic category (`public_info`, `login`, `views`, `resume`, `nextup`, `latest`, `items`, `item`, `seasons`, `episodes`, `playback_info`, `playing_start`, `playing_progress`, `playing_stopped`, or `other`), `ms` is elapsed duration in milliseconds, and `status` is the HTTP status code (`2xx` only after the response body is read successfully, with an empty `2xx` body counting as success) or `-1` when no HTTP response arrived, the call was cancelled, a `2xx` body was damaged, or a `login` response lacked required fields. |
 | `home.libraries` | integer | Number of libraries returned by the server. |
+| `home.refreshFailures` | array | Ordered list of generic failure names from the running home refresh (`views`, `resume`, `nextup`, `latest-N`, or `home` when a home error occurred with no failed call). Empty (`[]`) when home refresh succeeded cleanly; never contains library names, library IDs, addresses, or error text. |
 | `home.rows` | array | Generic row summaries `{ "id", "items", "realPosters", "placeholders", "failedImages" }`. `items` is the full row item count; the poster counts cover up to the first 20 items in the row. |
 | `images` | object | Cumulative `VeleDiagnostics` image outcome counters `{ "memory", "disk", "network", "failed", "placeholder" }` recorded during the run, including both UI image loads through `ImageCache` and the self-test's own poster check. |
 
 ### What Each Number Counts
 
-- **Row poster check (`home.rows[*]`)**: Row IDs are normalized to generic identifiers (`resume`, `nextup`, `latest-0`..`latest-n`, `row-0`..`row-n`). For each row, the self-test samples up to the first 20 items via `VeleImageURLs.cardURL(for:client:)` and loads each URL through `ImageCache.shared.image(for:maxPixel: 360)`:
+- **Home refresh failures (`home.refreshFailures`)**: Judged from the final outcome of each home call in `VeleHomeController` for the running refresh rather than by counting `timing.endpoints` records:
+  - Names appear in fixed order: `views`, `resume`, `nextup`, and `latest-N`, where `N` is the 0-based position of the library in the current eligible list (`movies` / `tvshows`, deduplicated by ID).
+  - Each library is judged by the final result of `latest` after the legacy `/Users/{id}/Items/Latest` fallback has been tried.
+  - When `views` succeeds, libraries removed by the fresh list count as neither success nor failure (a cancelled call for a removed library may still appear as `-1` in `timing.endpoints` and is not a failure).
+  - When `views` fails, the current eligible list is the cached library list and its libraries are judged the same way.
+  - `home` is recorded when the home page ended with a home error and no individual call failed.
+- **Row poster check (`home.rows[*]`)**: Row IDs are normalized to generic identifiers (`resume`, `nextup`, `latest-N`, `row-0`..`row-n`), where `latest-N` uses the same 0-based eligible library position `N` as `home.refreshFailures` so one name refers to one library across the whole report. For each row, the self-test samples up to the first 20 items via `VeleImageURLs.cardURL(for:client:)` and loads each URL through `ImageCache.shared.image(for:maxPixel: 360)`:
   - `items`: Total items in the row (before the 20-item sampling cap).
   - `realPosters`: Sampled items whose image loaded successfully.
-  - `failedImages`: Sampled items whose URL carries a non-empty `tag` query parameter (regardless of item or image type) and failed to return an image.
-  - `placeholders`: Sampled items with no URL (`nil`), or whose URL has no non-empty `tag` query parameter and returned no image.
-- **Image outcome counters (`images.*`)**: The self-test's own poster check uses `ImageCache.shared` and `VeleDiagnostics.shared`, so its loads are included alongside UI image loads (for example, a poster already loaded by the UI and checked again by the self-test adds another `memory` hit). Each finished `ImageCache` call records once, each caller sharing an in-flight load records its own outcome, and cancelled calls record nothing:
+  - `failedImages`: Sampled items whose URL carries a non-empty, non-blank `tag` query parameter (regardless of item or image type) and failed to return an image.
+  - `placeholders`: Sampled items with no URL (`nil`), or whose URL has no non-empty, non-blank `tag` query parameter and returned no image.
+- **Image outcome counters (`images.*`)**: The self-test's own poster check uses `ImageCache.shared` and `VeleDiagnostics.shared`, so its loads are included alongside UI image loads (for example, a poster already loaded by the UI and checked again by the self-test adds another `memory` hit). Each finished `ImageCache` call records once, each caller sharing an in-flight load records its own outcome, and cancelled calls record nothing. `ImageCache` and the row poster check use the same `tag` test, and `images.failed` and `images.placeholder` remain two separate counters:
   - `memory`: Finished `ImageCache` calls served from the in-memory cache.
   - `disk`: Finished `ImageCache` calls decoded from the on-disk image cache.
   - `network`: Finished `ImageCache` calls completed via a network fetch (including callers that shared an in-flight load).
-  - `failed`: Finished `ImageCache` calls that failed to fetch or decode an image (including callers that shared a failed load or hit the negative cache; cancelled calls are not counted).
-  - `placeholder`: Self-test poster check entries that had no image URL (`nil`).
+  - `failed`: Finished `ImageCache` calls whose address has a non-empty, non-blank `tag` query parameter and failed to fetch or decode an image (including callers that shared a failed load or hit the negative cache; cancelled calls are not counted).
+  - `placeholder`: Finished `ImageCache` calls whose address has no non-empty, non-blank `tag` query parameter and returned no image, plus self-test poster check entries that had no image URL (`nil`).
 
 ### Example Selftest JSON
 
@@ -70,6 +77,7 @@ Selftest output contains only generic operational metrics and never includes ser
   "bundleId": "org.vele.app.next",
   "home": {
     "libraries": 2,
+    "refreshFailures": [],
     "rows": [
       {
         "failedImages": 0,
@@ -185,4 +193,5 @@ If any check fails, `promote.sh` exits non-zero before moving the installed bund
 | *(fixed)* | `0` | App exits with status `0` within the bounded timeout. |
 | *(fixed)* | `PNG` | Snapshot is a fresh, non-empty, decodable PNG written during this run. |
 | *(fixed)* | `true` | `window.visible == true`. |
+| *(fixed)* | `[]` | `home refresh`: `home.refreshFailures` is present and an empty array (`[]`). |
 | *(fixed)* | `1` | `home.rows.length >= 1`. |

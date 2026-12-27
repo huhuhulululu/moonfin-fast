@@ -338,10 +338,10 @@ final class SelfTestDiagnosticsTests: XCTestCase {
         XCTAssertEqual(counts.failedImages, 4)
         XCTAssertEqual(counts.placeholders, 4)
 
-        // Diagnostics recorded: 2 network hits, 7 failed image loads, 1 nil-address placeholder.
+        // Diagnostics recorded: 2 network hits, 4 tagged failed image loads, 4 placeholders (3 untagged/blank + 1 nil).
         XCTAssertEqual(
             diag.snapshot().images,
-            VeleDiagnostics.ImageCounters(network: 2, failed: 7, placeholder: 1)
+            VeleDiagnostics.ImageCounters(network: 2, failed: 4, placeholder: 4)
         )
     }
 
@@ -363,5 +363,328 @@ final class SelfTestDiagnosticsTests: XCTestCase {
 
         XCTAssertEqual(counts, SelfTestRunner.PosterCounts(realPosters: 0, placeholders: 2, failedImages: 0))
         XCTAssertEqual(diag.snapshot().images, VeleDiagnostics.ImageCounters(placeholder: 2))
+    }
+
+    func testImageCacheClassifiesFailedAndPlaceholderByTag() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let diag = VeleDiagnostics()
+        let cache = ImageCache(directory: dir, diagnostics: diag) { _ in
+            throw StubError.notFound
+        }
+
+        let untaggedURLs = [
+            URL(string: "http://127.0.0.1/Items/m1/Images/Primary?maxWidth=320")!,
+            URL(string: "http://127.0.0.1/Items/m2/Images/Primary?tag=")!,
+            URL(string: "http://127.0.0.1/Items/m3/Images/Primary?tag=%20")!,
+        ]
+        for url in untaggedURLs {
+            XCTAssertFalse(ImageCache.hasNonEmptyImageTag(url))
+            XCTAssertEqual(ImageCache.hasNonEmptyImageTag(url), SelfTestRunner.hasNonEmptyImageTag(url))
+            let img = await cache.image(for: url, maxPixel: 360)
+            XCTAssertNil(img)
+        }
+        XCTAssertEqual(diag.snapshot().images, VeleDiagnostics.ImageCounters(failed: 0, placeholder: 3))
+
+        let taggedURLs = [
+            URL(string: "http://127.0.0.1/Items/m4/Images/Primary?tag=p4")!,
+            URL(string: "http://127.0.0.1/Items/series1/Images/Primary?tag=s1")!,
+            URL(string: "http://127.0.0.1/Items/m5/Images/Backdrop?tag=b5")!,
+            URL(string: "http://127.0.0.1/Items/s2/Images/Thumb?tag=th2")!,
+        ]
+        for url in taggedURLs {
+            XCTAssertTrue(ImageCache.hasNonEmptyImageTag(url))
+            XCTAssertEqual(ImageCache.hasNonEmptyImageTag(url), SelfTestRunner.hasNonEmptyImageTag(url))
+            let img = await cache.image(for: url, maxPixel: 360)
+            XCTAssertNil(img)
+        }
+        XCTAssertEqual(diag.snapshot().images, VeleDiagnostics.ImageCounters(failed: 4, placeholder: 3))
+    }
+
+    func testRefreshStateDecisionRules() {
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: -1, isLoading: true, homeError: nil),
+            .running
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 0, isLoading: true, homeError: nil),
+            .running
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 120, isLoading: true, homeError: "synthetic error"),
+            .running
+        )
+
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 0, isLoading: false, homeError: nil),
+            .succeeded
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 240, isLoading: false, homeError: nil),
+            .succeeded
+        )
+
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 0, isLoading: false, homeError: "synthetic error"),
+            .failed
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 185, isLoading: false, homeError: "synthetic error"),
+            .failed
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: -1, isLoading: false, homeError: "synthetic error"),
+            .failed
+        )
+
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: -1, isLoading: false, homeError: nil),
+            .running
+        )
+    }
+
+    func testNormalizedRowIdsUseEligibleLibraryPositions() {
+        let libraries = [
+            VeleItem(id: "lib-music", name: "Audio", type: "CollectionFolder", collectionType: "music"),
+            VeleItem(id: "lib-alpha", name: "Alpha", type: "CollectionFolder", collectionType: "movies"),
+            VeleItem(id: "lib-beta", name: "Beta", type: "CollectionFolder", collectionType: "tvshows"),
+            VeleItem(id: "lib-gamma", name: "Gamma", type: "CollectionFolder", collectionType: "movies"),
+        ]
+        let rows = [
+            VeleHomeRow(id: "resume", title: "继续观看", items: []),
+            VeleHomeRow(id: "latest-lib-beta", title: "最新 · Beta", items: []),
+            VeleHomeRow(id: "latest-lib-gamma", title: "最新 · Gamma", items: []),
+        ]
+
+        let ids = SelfTestRunner.normalizedRowIds(for: rows, libraries: libraries)
+        XCTAssertEqual(ids, ["resume", "latest-1", "latest-2"])
+        for id in ids {
+            XCTAssertFalse(id.contains("lib-"))
+            XCTAssertFalse(id.contains("Beta"))
+            XCTAssertFalse(id.contains("Gamma"))
+        }
+
+        // Legacy cached latest row with empty libraries still gets a generic latest-0 identifier.
+        let fallbackIds = SelfTestRunner.normalizedRowIds(
+            for: [VeleHomeRow(id: "latest-cached-secret", title: "Cached", items: [])],
+            libraries: []
+        )
+        XCTAssertEqual(fallbackIds, ["latest-0"])
+    }
+
+    func testReportUsesRefreshFailuresAndIgnoresEndpointRecords() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let libraries = [
+            VeleItem(id: "lib-1", name: "Library A", type: "CollectionFolder", collectionType: "movies"),
+            VeleItem(id: "lib-2", name: "Library B", type: "CollectionFolder", collectionType: "music"),
+        ]
+        let cancelledRemovedEndpoints = [
+            VeleDiagnostics.EndpointRecord(name: "views", ms: 10, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "resume", ms: 12, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "nextup", ms: 14, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "latest", ms: 15, status: -1),
+            VeleDiagnostics.EndpointRecord(name: "latest", ms: 16, status: 200),
+        ]
+        let windowInfo = SelfTestReport.WindowInfo(visible: true, width: 1280, height: 800)
+
+        // 1. Clean refresh with cancelled removed library (-1 in endpoints) writes empty refreshFailures.
+        let okReport = SelfTestRunner.makeReport(
+            bundleId: "org.vele.app.next",
+            pid: 42,
+            launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            binarySha256: String(repeating: "a", count: 64),
+            window: windowInfo,
+            firstPaintMs: 50,
+            refreshMs: 120,
+            libraries: libraries,
+            rows: [],
+            diagnostics: VeleDiagnostics.Snapshot(
+                endpoints: cancelledRemovedEndpoints,
+                images: VeleDiagnostics.ImageCounters()
+            ),
+            refreshFailures: [],
+            refreshState: .succeeded
+        )
+        let okPath = dir.appendingPathComponent("ok.json").path
+        try SelfTestRunner.writeReport(okReport, to: okPath)
+        let okJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: okPath))) as? [String: Any]
+        )
+        XCTAssertEqual(okJSON["version"] as? Int, 1)
+        let okHome = try XCTUnwrap(okJSON["home"] as? [String: Any])
+        XCTAssertEqual(okHome["libraries"] as? Int, 2)
+        XCTAssertEqual(okHome["refreshFailures"] as? [String], [])
+
+        // 2. Refresh error with empty refreshFailures falls back to ["home"].
+        let homeErrorReport = SelfTestRunner.makeReport(
+            bundleId: "org.vele.app.next",
+            pid: 42,
+            launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            binarySha256: String(repeating: "a", count: 64),
+            window: windowInfo,
+            firstPaintMs: 50,
+            refreshMs: 120,
+            libraries: libraries,
+            rows: [],
+            diagnostics: VeleDiagnostics.Snapshot(endpoints: [], images: VeleDiagnostics.ImageCounters()),
+            refreshFailures: [],
+            refreshState: .failed
+        )
+        XCTAssertEqual(homeErrorReport.home.refreshFailures, ["home"])
+
+        // 3. Refresh error with non-empty refreshFailures preserves the list without adding "home".
+        let viewsFailReport = SelfTestRunner.makeReport(
+            bundleId: "org.vele.app.next",
+            pid: 42,
+            launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            binarySha256: String(repeating: "a", count: 64),
+            window: windowInfo,
+            firstPaintMs: 50,
+            refreshMs: 120,
+            libraries: libraries,
+            rows: [],
+            diagnostics: VeleDiagnostics.Snapshot(endpoints: [], images: VeleDiagnostics.ImageCounters()),
+            refreshFailures: ["views"],
+            refreshState: .failed
+        )
+        XCTAssertEqual(viewsFailReport.home.refreshFailures, ["views"])
+
+        // 4. Failed call in refreshFailures is preserved even when all endpoint records are 200.
+        let all200 = [
+            VeleDiagnostics.EndpointRecord(name: "views", ms: 10, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "resume", ms: 12, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "nextup", ms: 14, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "latest", ms: 16, status: 200),
+        ]
+        let latestFailReport = SelfTestRunner.makeReport(
+            bundleId: "org.vele.app.next",
+            pid: 42,
+            launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            binarySha256: String(repeating: "a", count: 64),
+            window: windowInfo,
+            firstPaintMs: 50,
+            refreshMs: 120,
+            libraries: libraries,
+            rows: [],
+            diagnostics: VeleDiagnostics.Snapshot(endpoints: all200, images: VeleDiagnostics.ImageCounters()),
+            refreshFailures: ["latest-0"],
+            refreshState: .succeeded
+        )
+        XCTAssertEqual(latestFailReport.home.refreshFailures, ["latest-0"])
+    }
+
+    func testReportAndAcceptScriptIntegration() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let acceptScript = repoRoot.appendingPathComponent("scripts/accept.sh")
+        let pngData = try makeValidPNGData()
+        let pngHex = pngData.map { String(format: "%02x", $0) }.joined()
+
+        let libraries = [
+            VeleItem(id: "lib-0", name: "Library 0", type: "CollectionFolder", collectionType: "movies"),
+        ]
+        let rows = [
+            SelfTestReport.RowInfo(
+                id: "latest-0",
+                items: 1,
+                realPosters: 1,
+                placeholders: 0,
+                failedImages: 0
+            ),
+        ]
+        let diagnostics = VeleDiagnostics.Snapshot(
+            endpoints: [
+                VeleDiagnostics.EndpointRecord(name: "views", ms: 10, status: 200),
+                VeleDiagnostics.EndpointRecord(name: "resume", ms: 12, status: 200),
+                VeleDiagnostics.EndpointRecord(name: "nextup", ms: 14, status: 200),
+            ],
+            images: VeleDiagnostics.ImageCounters(network: 1, failed: 1, placeholder: 0)
+        )
+
+        func runCase(name: String, refreshFailures: [String], expectedPass: Bool) throws {
+            let caseDir = dir.appendingPathComponent(name, isDirectory: true)
+            let acceptDir = caseDir.appendingPathComponent("accept", isDirectory: true)
+            let appDir = caseDir.appendingPathComponent("Candidate.app", isDirectory: true)
+            let binaryURL = appDir.appendingPathComponent("Contents/MacOS/Vele")
+            try FileManager.default.createDirectory(at: acceptDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: binaryURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+
+            let templateURL = caseDir.appendingPathComponent("template-report.json")
+            let report = SelfTestRunner.makeReport(
+                bundleId: "org.vele.app.next",
+                pid: 1,
+                launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                binarySha256: String(repeating: "0", count: 64),
+                window: SelfTestReport.WindowInfo(visible: true, width: 1280, height: 800),
+                firstPaintMs: 40,
+                refreshMs: 90,
+                libraries: libraries,
+                rows: rows,
+                diagnostics: diagnostics,
+                refreshFailures: refreshFailures,
+                refreshState: .succeeded
+            )
+            try SelfTestRunner.writeReport(report, to: templateURL.path)
+
+            let script = """
+            #!/usr/bin/env python3
+            import hashlib, json, os, pathlib, sys
+            assert sys.argv[1] == "--selftest" and sys.argv[3] == "--snapshot"
+            data = json.loads(pathlib.Path(\(String(reflecting: templateURL.path))).read_text())
+            data["pid"] = os.getpid()
+            data["binarySha256"] = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
+            pathlib.Path(sys.argv[2]).write_text(json.dumps(data))
+            pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex("\(pngHex)"))
+            """
+            try script.write(to: binaryURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binaryURL.path)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = [
+                "-c",
+                "function /usr/bin/log { return 0; }; source \"$1\"",
+                "bash",
+                acceptScript.path,
+            ]
+            var env = ProcessInfo.processInfo.environment
+            env["VELE_NEXT_APP"] = appDir.path
+            env["VELE_ACCEPT_DIR"] = acceptDir.path
+            proc.environment = env
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            proc.waitUntilExit()
+
+            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            XCTAssertEqual(proc.terminationStatus, expectedPass ? 0 : 1, "\(name): \(output)")
+
+            let resultData = try Data(contentsOf: acceptDir.appendingPathComponent("accept-result.json"))
+            let resultObj = try XCTUnwrap(JSONSerialization.jsonObject(with: resultData) as? [String: Any])
+            XCTAssertEqual(resultObj["pass"] as? Bool, expectedPass, name)
+
+            let checks = try XCTUnwrap(resultObj["checks"] as? [[String: Any]])
+            let homeCheck = try XCTUnwrap(checks.first(where: { ($0["name"] as? String) == "home refresh" }))
+            XCTAssertEqual(homeCheck["pass"] as? Bool, expectedPass, name)
+            let failedImagesCheck = try XCTUnwrap(
+                checks.first(where: { ($0["name"] as? String) == "failedImages <= 0" })
+            )
+            XCTAssertEqual(failedImagesCheck["pass"] as? Bool, true, name)
+        }
+
+        try runCase(name: "refresh-failed-with-images-failed-1", refreshFailures: ["latest-0"], expectedPass: false)
+        try runCase(name: "refresh-ok-with-images-failed-1", refreshFailures: [], expectedPass: true)
     }
 }

@@ -18,6 +18,7 @@ final class AppState: ObservableObject {
     @Published var playback: PlaybackRequest?
     @Published var firstPaintMs: Int = -1
     @Published var refreshMs: Int = -1
+    private(set) var refreshFailures: [String] = []
 
     let launchUptime = ProcessInfo.processInfo.systemUptime
     var client: VeleClient?
@@ -107,6 +108,7 @@ final class AppState: ObservableObject {
         homeError = homeState.homeError
         otherError = homeState.otherError
         errorText = homeState.errorText
+        refreshFailures = homeState.refreshFailures
     }
 
     private func applySnapshot(_ snapshot: VeleHomeSnapshot) {

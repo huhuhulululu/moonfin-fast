@@ -663,7 +663,28 @@ if isinstance(selftest, dict) and isinstance(selftest.get("window"), dict):
 else:
     add_check("window.visible", False, selftest_error or "missing window object")
 
-# 4. rows >= 1
+# 4. home refresh
+if isinstance(selftest, dict) and isinstance(selftest.get("home"), dict):
+    home = selftest["home"]
+    if "refreshFailures" not in home:
+        add_check("home refresh", False, "missing home.refreshFailures")
+    else:
+        refresh_failures = home["refreshFailures"]
+        if isinstance(refresh_failures, list) and len(refresh_failures) == 0:
+            add_check("home refresh", True, "refreshFailures=[]")
+        elif isinstance(refresh_failures, list):
+            items = ", ".join(str(item) for item in refresh_failures)
+            add_check("home refresh", False, f"refreshFailures=[{items}]")
+        else:
+            add_check(
+                "home refresh",
+                False,
+                f"invalid home.refreshFailures type ({type(refresh_failures).__name__})",
+            )
+else:
+    add_check("home refresh", False, selftest_error or "missing home object")
+
+# 5. rows >= 1
 rows = None
 if isinstance(selftest, dict) and isinstance(selftest.get("home"), dict):
     r = selftest["home"].get("rows")
@@ -675,7 +696,7 @@ if rows is not None:
 else:
     add_check("rows >= 1", False, selftest_error or "missing home.rows")
 
-# 5. sum(failedImages) <= MAX_FAILED_IMAGES
+# 6. sum(failedImages) <= MAX_FAILED_IMAGES
 if rows is not None:
     try:
         total_failed = sum(int(row["failedImages"]) for row in rows)
@@ -689,7 +710,7 @@ if rows is not None:
 else:
     add_check(f"failedImages <= {max_failed_images}", False, selftest_error or "missing home.rows")
 
-# 6. layout conflicts <= MAX_LAYOUT_CONFLICTS
+# 7. layout conflicts <= MAX_LAYOUT_CONFLICTS
 if layout_conflicts >= 0:
     add_check(
         f"layout conflicts <= {max_layout_conflicts}",
@@ -703,7 +724,7 @@ else:
         "unified log query unavailable or failed",
     )
 
-# 7. firstPaintMs <= MAX_FIRST_PAINT_MS (when set)
+# 8. firstPaintMs <= MAX_FIRST_PAINT_MS (when set)
 if max_first_paint_raw.strip() != "":
     max_first_paint = int(max_first_paint_raw)
     timing = selftest.get("timing") if isinstance(selftest, dict) else None

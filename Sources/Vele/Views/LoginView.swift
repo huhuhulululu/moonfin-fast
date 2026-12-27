@@ -17,7 +17,7 @@ struct LoginView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
             VStack(spacing: 10) {
-                TextField("服务器地址，如 http://192.168.1.10:8096", text: $server)
+                TextField("服务器地址", text: $server)
                     .textFieldStyle(.roundedBorder)
                 TextField("用户名", text: $username)
                     .textFieldStyle(.roundedBorder)
@@ -35,15 +35,14 @@ struct LoginView: View {
             .disabled(busy || server.isEmpty || username.isEmpty)
             if let error = self.error {
                 Text(error)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color(nsColor: .systemRed))
                     .font(.system(size: 12))
                     .frame(width: 380)
             }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(red: 0.07, green: 0.07, blue: 0.09))
-        .preferredColorScheme(.dark)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private func connect() async {

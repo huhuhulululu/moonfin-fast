@@ -1,0 +1,9 @@
+VERDICT: REJECT
+NONCE: be50f5d7a1d0dc6d23fa40d0
+SHA: 15ff81270b534226f0ad1eb53698ab872cc3fb2b
+Verify `swift test --filter VeleCoreTests.AudioTrackSelection` fails. `testReadsJSONSerializedMediaStreamsWithoutBoolNumberConfusion` keeps only streamIndex 4 and drops the JSON Index 1 `eng` track.
+Location: Sources/VeleCore/AudioTrackSelection.swift (`isBoolean`, used by `nonNegativeWholeNumber` and `boolFlag`).
+Invariant: an audio Index that is a whole number of 0 or more is kept; every Verify command passes.
+Reproducer: on Linux, JSONSerialization of `{"MediaStreams":[{"Type":"Audio","Index":0,"Language":"eng"},{"Type":"Audio","Index":1,"Language":"jpn"}]}` makes `Index` an NSNumber for which `value is Bool` is true, so both tracks are discarded and the reader returns []. The same JSON path is what `VeleClient.playbackInfo` produces, and Index 1 is the usual first audio stream.
+The same `value is Bool` check treats JSON `IsDefault: 1` as a true default flag when Index is 4.
+Notes: the task text matches the original goal. `swift build --target VeleCore`, `swift test --filter VeleCoreTests.LanguageTag`, and `swift test --filter VeleCoreTests.SubtitleLanguage` passed. The five pull request 30 subtitle tests stayed unchanged and passed. The revision adds 1048 lines versus the about-700 size note.

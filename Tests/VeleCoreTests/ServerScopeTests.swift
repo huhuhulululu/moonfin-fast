@@ -953,4 +953,250 @@ final class ServerScopeTests: XCTestCase {
     let catalog = VeleServerCatalog(defaults: suite, cache: cache)
     XCTAssertEqual(catalog.configuredScopes, [VeleServerScope(session: good)])
   }
+
+  // MARK: - Exact address spellings and recovery from stored entries
+
+  private func withSensitiveAddress(_ session: VeleSession) -> VeleSession {
+    var result = session
+    result.serverURL = session.serverURL.replacingOccurrences(
+      of: "//", with: "//placeholder:\(syntheticSecret)@"
+    ) + "?\(syntheticQueryKey)"
+    return result
+  }
+
+  private func injectAlias(_ session: VeleSession, into suite: UserDefaults) throws -> String {
+    let origin = VeleServerScope(session: session).normalizedOrigin
+    let suffix = Data(origin.precomposedStringWithCanonicalMapping.utf8).base64EncodedString()
+    let key = "\(veleServerCatalogEquivalentURLsKey).\(suffix)"
+    suite.set(try JSONEncoder().encode([session.serverURL]), forKey: key)
+    return key
+  }
+
+  private func seedCache(_ sessions: [VeleSession], in cache: VeleCache) {
+    for session in sessions {
+      cache.saveHome([], session: session)
+      cache.saveLibraries([], session: session)
+      XCTAssertNotNil(cache.loadHome(session: session))
+      XCTAssertNotNil(cache.loadLibraries(session: session))
+    }
+  }
+
+  func testPinnedAddressPreservesOriginalBytesWithAndWithoutSensitiveParts() throws {
+    var standard = sample(1)
+    standard.serverURL += "/%2f/path@part/"
+    var malformed = sample(2)
+    malformed.serverURL += ":invalid/path/"
+    XCTAssertNil(URLComponents(string: malformed.serverURL))
+    var relative = sample(3)
+    relative.serverURL = String(relative.serverURL.dropFirst("http:".count))
+    let fragment = "#e\u{301}?part@fragment/"
+
+    for base in [standard, malformed, relative] {
+      for input in [base, withSensitiveAddress(base)] {
+        let (catalog, reopened, suite) = try makeCatalogs()
+        var session = input
+        session.serverURL += fragment
+        var clean = base
+        clean.serverURL += fragment
+        seedCache([clean], in: catalog.cache)
+        catalog.activate(session: session)
+
+        let stored = try XCTUnwrap(storedSessions(in: suite).first)
+        let active = try XCTUnwrap(reopened.activeSession)
+        XCTAssertEqual(VeleServerScope(session: session), VeleServerScope(session: clean))
+        XCTAssertEqual(Data(stored.serverURL.utf8), Data(clean.serverURL.utf8))
+        XCTAssertEqual(Data(active.serverURL.utf8), Data(clean.serverURL.utf8))
+        XCTAssertNotNil(catalog.cache.loadHome(session: active))
+        assertSuiteExcludesSecrets(suite)
+      }
+    }
+  }
+
+  func testConfigureClearsStoredSensitiveCacheBeforeReplacingPinAndAliases() throws {
+    let (catalog, reopened, suite) = try makeCatalogs()
+    let pin = sample(1)
+    var alias = pin
+    alias.serverURL += "/"
+    let dirtyPin = withSensitiveAddress(pin)
+    let dirtyAlias = withSensitiveAddress(alias)
+    try injectSession(dirtyPin, into: suite)
+    let key = try injectAlias(dirtyAlias, into: suite)
+    seedCache([pin, alias, dirtyPin, dirtyAlias], in: catalog.cache)
+
+    catalog.configure(pin)
+
+    assertSuiteExcludesSecrets(suite)
+    XCTAssertEqual(reopened.session(for: VeleServerScope(session: pin)), pin)
+    let data = try XCTUnwrap(suite.data(forKey: key))
+    XCTAssertEqual(try JSONDecoder().decode([String].self, from: data), [alias.serverURL])
+    for session in [dirtyPin, dirtyAlias] {
+      XCTAssertNil(catalog.cache.loadHome(session: session))
+      XCTAssertNil(catalog.cache.loadLibraries(session: session))
+    }
+    for session in [pin, alias] {
+      XCTAssertNotNil(catalog.cache.loadHome(session: session))
+      XCTAssertNotNil(catalog.cache.loadLibraries(session: session))
+    }
+  }
+
+  func testLogoutCleansStillSensitivePinAndSharedAliasesWithMissingIndex() throws {
+    let (catalog, reopened, suite) = try makeCatalogs()
+    let pin = sample(1)
+    var other = pin
+    other.userId += "-other"
+    var alias = pin, otherAlias = other
+    alias.serverURL += "/"
+    otherAlias.serverURL += "/"
+    let dirtyPin = withSensitiveAddress(pin)
+    let dirtyAlias = withSensitiveAddress(alias)
+    let otherDirtyAlias = withSensitiveAddress(otherAlias)
+    catalog.activate(session: pin)
+    catalog.configure(other)
+    try injectSession(dirtyPin, into: suite)
+    let key = try injectAlias(dirtyAlias, into: suite)
+    suite.removeObject(forKey: veleServerCatalogSessionsKey)
+    let removed = [pin, dirtyPin, alias, dirtyAlias, otherDirtyAlias]
+    seedCache(removed + [other, otherAlias], in: catalog.cache)
+
+    reopened.logout()
+
+    assertSuiteExcludesSecrets(suite)
+    var loggedOut = pin
+    loggedOut.token = ""
+    XCTAssertTrue(storedSessions(in: suite).contains(loggedOut))
+    let data = try XCTUnwrap(suite.data(forKey: key))
+    XCTAssertEqual(try JSONDecoder().decode([String].self, from: data), [alias.serverURL])
+    for session in removed {
+      XCTAssertNil(catalog.cache.loadHome(session: session))
+      XCTAssertNil(catalog.cache.loadLibraries(session: session))
+    }
+    for session in [other, otherAlias] {
+      XCTAssertNotNil(catalog.cache.loadHome(session: session))
+      XCTAssertNotNil(catalog.cache.loadLibraries(session: session))
+    }
+    XCTAssertTrue(catalog.activate(VeleServerScope(session: other)))
+    catalog.logout()
+    XCTAssertEqual(suite.data(forKey: key), data)
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: catalog.cache.root.path), [])
+  }
+
+  func testActivationAndImportStripIndividualAddressPartsAndPreserveCleanCache() throws {
+    let pin = sample(1)
+    let authority = String(pin.serverURL.dropFirst("http://".count))
+    let cases = [
+      credentialURL(hostPort: authority, user: syntheticSecret),
+      credentialURL(hostPort: authority, user: "placeholder", password: syntheticSecret),
+      credentialURL(hostPort: authority, queryValue: syntheticQueryKey)
+    ]
+    for pair in cases {
+      var session = pin
+      session.serverURL = pair.dirty
+      for importing in [false, true] {
+        let (catalog, reopened, suite) = try makeCatalogs()
+        seedCache([session, pin], in: catalog.cache)
+        if importing {
+          catalog.importLegacySession(try JSONEncoder().encode(session))
+        } else {
+          catalog.activate(session: session)
+        }
+        assertSuiteExcludesSecrets(suite)
+        XCTAssertEqual(reopened.activeSession, pin)
+        XCTAssertNil(catalog.cache.loadHome(session: session))
+        XCTAssertNotNil(catalog.cache.loadHome(session: pin))
+      }
+    }
+  }
+
+  func testIncomingAliasesKeepDistinctFragmentBytesAfterCleaning() throws {
+    let (catalog, reopened, suite) = try makeCatalogs()
+    let pin = sample(1)
+    catalog.activate(session: pin)
+    for fragment in ["#\u{e9}", "#e\u{301}"] {
+      var clean = pin, dirty = withSensitiveAddress(pin)
+      clean.serverURL += fragment
+      dirty.serverURL += fragment
+      seedCache([clean, dirty], in: catalog.cache)
+      catalog.configure(dirty)
+      assertSuiteExcludesSecrets(suite)
+      XCTAssertNil(catalog.cache.loadHome(session: dirty))
+      XCTAssertNotNil(catalog.cache.loadHome(session: clean))
+    }
+    XCTAssertEqual(reopened.activeSession, pin)
+    reopened.logout()
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: catalog.cache.root.path), [])
+  }
+
+  func testScopeActivationAndLegacyImportCleanExistingSessionWithoutReplacingIt() throws {
+    let pin = sample(1)
+    let dirtyPin = withSensitiveAddress(pin)
+    var alias = pin
+    alias.serverURL += "/"
+    alias.token += "-legacy"
+    let dirtyAlias = withSensitiveAddress(alias)
+    let scope = VeleServerScope(session: pin)
+    for importing in [false, true] {
+      let (catalog, reopened, suite) = try makeCatalogs()
+      try injectSession(dirtyPin, into: suite)
+      _ = try injectAlias(dirtyAlias, into: suite)
+      seedCache([pin, dirtyPin, dirtyAlias], in: catalog.cache)
+      if importing {
+        catalog.importLegacySession(try JSONEncoder().encode(dirtyAlias))
+      } else {
+        XCTAssertTrue(catalog.activate(scope))
+      }
+      assertSuiteExcludesSecrets(suite)
+      XCTAssertEqual(storedSessions(in: suite), [pin])
+      XCTAssertEqual(reopened.activeSession, pin)
+      XCTAssertNil(catalog.cache.loadHome(session: dirtyPin))
+      XCTAssertNil(catalog.cache.loadHome(session: dirtyAlias))
+      XCTAssertNotNil(catalog.cache.loadHome(session: pin))
+    }
+  }
+
+  func testSessionUnderWrongKeyIsNotListedReturnedOrActivated() throws {
+    let (catalog, reopened, suite) = try makeCatalogs()
+    let valid = sample(1), misplaced = sample(2)
+    let scope = VeleServerScope(session: valid)
+    let wrongScope = VeleServerScope(session: sample(3))
+    catalog.activate(session: valid)
+    suite.set(try JSONEncoder().encode(misplaced), forKey: catalogSessionKey(for: wrongScope))
+    XCTAssertEqual(reopened.configuredScopes, [scope])
+    XCTAssertNil(reopened.session(for: wrongScope))
+    XCTAssertNil(reopened.session(for: VeleServerScope(session: misplaced)))
+    XCTAssertFalse(reopened.activate(wrongScope))
+    XCTAssertEqual(catalog.activeSession, valid)
+    reopened.configure(sample(3))
+    XCTAssertEqual(catalog.configuredScopes, [scope, wrongScope])
+    XCTAssertEqual(catalog.session(for: wrongScope), sample(3))
+  }
+
+  func testIndexIsUntouchedOnReadAndRepairedByEachWrite() throws {
+    let a = sample(1), b = sample(2)
+    let scopes = [a, b].map(VeleServerScope.init(session:))
+    let encoder = JSONEncoder()
+    let indexes: [Data?] = [
+      nil, Data([0xff]), try encoder.encode([scopes[0]]),
+      try encoder.encode(scopes + [VeleServerScope(session: sample(3))]),
+      try encoder.encode(scopes + [scopes[0]])
+    ]
+    let writes: [(VeleServerCatalog) -> Void] = [
+      { $0.configure(a) }, { $0.activate(session: b) },
+      { XCTAssertTrue($0.activate(scopes[1])) }, { $0.logout() }
+    ]
+    for write in writes {
+      let (catalog, reader, suite) = try makeCatalogs()
+      catalog.configure(b)
+      for index in indexes {
+        catalog.activate(session: a)
+        suite.set(index, forKey: veleServerCatalogSessionsKey)
+        XCTAssertEqual(reader.configuredScopes, scopes)
+        XCTAssertEqual(suite.data(forKey: veleServerCatalogSessionsKey), index)
+        write(catalog)
+        let data = try XCTUnwrap(suite.data(forKey: veleServerCatalogSessionsKey))
+        XCTAssertEqual(try JSONDecoder().decode([VeleServerScope].self, from: data), scopes)
+        XCTAssertEqual(reader.configuredScopes, scopes)
+        XCTAssertEqual(VeleServerCatalog(defaults: suite, cache: catalog.cache).configuredScopes, scopes)
+      }
+    }
+  }
 }

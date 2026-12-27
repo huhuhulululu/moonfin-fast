@@ -1562,6 +1562,574 @@ final class ImageRequestCoordinatorTests: XCTestCase {
             XCTFail("Expected CancellationError")
         } catch is CancellationError {}
     }
+
+    // MARK: - Size-independent negative cache
+
+    func testSizeIndependentNegativeCache_FailureAt360HoldsBack360And480Within15sThen480SucceedsAfter15s() async throws {
+        let clock = TestClock(10_000)
+        let calls = AtomicCounter()
+
+        let coordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 16,
+            clock: { clock.now() },
+            loader: { key in
+                let call = calls.increment()
+                if call == 1 {
+                    throw StubError.transient(101)
+                }
+                return "ok-\(key.maxPixel)-\(call)"
+            }
+        )
+
+        let url = makeURL("/Items/item-size-ok/Images/Primary?api_key=tok-1&quality=90&tag=tag-1")
+        let key360 = ImageRequestKey(url: url, maxPixel: 360)
+        let key480 = ImageRequestKey(url: url, maxPixel: 480)
+        XCTAssertNotEqual(key360, key480)
+        XCTAssertNotEqual(key360.storageKey, key480.storageKey)
+
+        // Initial failure at 360 records 1 failure for the address.
+        do {
+            _ = try await coordinator.load(for: key360)
+            XCTFail("Expected initial failure at 360")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(101))
+        }
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // Within 15s, both 360 and 480 throw the recorded error without calling loader.
+        for delta in [0.0, 7.0, 7.9] {
+            clock.advance(by: delta)
+            for key in [key360, key480] {
+                do {
+                    _ = try await coordinator.load(for: key)
+                    XCTFail("Expected cached failure for maxPixel=\(key.maxPixel) at t=\(clock.now())")
+                } catch let error as StubError {
+                    XCTAssertEqual(error, .transient(101))
+                }
+            }
+            XCTAssertEqual(calls.value, 1)
+            XCTAssertEqual(coordinator.negativeEntryCount, 1)
+        }
+
+        // At exactly 15s elapsed (10015.0), 480 sends one request and succeeds.
+        clock.advance(by: 0.1)
+        let value480 = try await coordinator.load(for: key480)
+        XCTAssertEqual(value480, "ok-480-2")
+        XCTAssertEqual(calls.value, 2)
+        XCTAssertEqual(coordinator.negativeEntryCount, 0)
+
+        // Success cleared the recorded failure, so 360 can immediately load as well.
+        let value360 = try await coordinator.load(for: key360)
+        XCTAssertEqual(value360, "ok-360-3")
+        XCTAssertEqual(calls.value, 3)
+        XCTAssertEqual(coordinator.negativeEntryCount, 0)
+    }
+
+    func testSizeIndependentNegativeCache_FailureAt480After15sHoldsBack360Again() async throws {
+        let clock = TestClock(11_000)
+        let calls = AtomicCounter()
+
+        let coordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 16,
+            clock: { clock.now() },
+            loader: { key in
+                let call = calls.increment()
+                switch call {
+                case 1: throw StubError.transient(1)
+                case 2: throw StubError.transient(2)
+                default: return "recovered-\(key.maxPixel)-\(call)"
+                }
+            }
+        )
+
+        let url = makeURL("/Items/item-size-refail/Images/Primary?api_key=tok-1&quality=90&tag=tag-2")
+        let key360 = ImageRequestKey(url: url, maxPixel: 360)
+        let key480 = ImageRequestKey(url: url, maxPixel: 480)
+
+        do {
+            _ = try await coordinator.load(for: key360)
+            XCTFail("Expected first failure at 360")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(1))
+        }
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // Within first 15s window, 480 is held back.
+        clock.advance(by: 10)
+        do {
+            _ = try await coordinator.load(for: key480)
+            XCTFail("Expected cached first failure at 480")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(1))
+        }
+        XCTAssertEqual(calls.value, 1)
+
+        // After 15s, 480 sends one request and fails with a new error.
+        clock.advance(by: 5)
+        do {
+            _ = try await coordinator.load(for: key480)
+            XCTFail("Expected second failure at 480")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(2))
+        }
+        XCTAssertEqual(calls.value, 2)
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // New failure holds back 360 (and 480) again for the next 15s.
+        for delta in [0.0, 10.0, 4.9] {
+            clock.advance(by: delta)
+            do {
+                _ = try await coordinator.load(for: key360)
+                XCTFail("Expected cached second failure at 360")
+            } catch let error as StubError {
+                XCTAssertEqual(error, .transient(2))
+            }
+            XCTAssertEqual(calls.value, 2)
+            XCTAssertEqual(coordinator.negativeEntryCount, 1)
+        }
+
+        // After the second 15s window expires, 360 sends one request and succeeds.
+        clock.advance(by: 0.1)
+        let recovered = try await coordinator.load(for: key360)
+        XCTAssertEqual(recovered, "recovered-360-3")
+        XCTAssertEqual(calls.value, 3)
+        XCTAssertEqual(coordinator.negativeEntryCount, 0)
+    }
+
+    func testSizeIndependentNegativeCache_AddressesDifferingOnlyInMaxWidthOrMaxHeightShareFailure() async throws {
+        let clock = TestClock(12_000)
+        let calls = AtomicCounter()
+
+        let coordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 16,
+            clock: { clock.now() },
+            loader: { key in
+                let call = calls.increment()
+                switch call {
+                case 1: throw StubError.transient(11)
+                case 2: throw StubError.transient(22)
+                default: return "ok-\(key.maxPixel)-\(call)"
+                }
+            }
+        )
+
+        let keyW320 = ImageRequestKey(
+            url: makeURL("/Items/item-w/Images/Primary?api_key=tok-1&maxWidth=320&quality=90&tag=t1"),
+            maxPixel: 360
+        )
+        let keyW600 = ImageRequestKey(
+            url: makeURL("/Items/item-w/Images/Primary?tag=t1&quality=90&maxWidth=600&api_key=tok-1"),
+            maxPixel: 480
+        )
+        let keyH480 = ImageRequestKey(
+            url: makeURL("/Items/item-w/Images/Primary?api_key=tok-1&maxHeight=480&quality=90&tag=t1"),
+            maxPixel: 480
+        )
+        let keyNoSize = ImageRequestKey(
+            url: makeURL("/Items/item-w/Images/Primary?api_key=tok-1&quality=90&tag=t1"),
+            maxPixel: 480
+        )
+        XCTAssertEqual(Set([keyW320, keyW600, keyH480, keyNoSize]).count, 4)
+
+        // Fail with maxWidth=320.
+        do {
+            _ = try await coordinator.load(for: keyW320)
+            XCTFail("Expected initial failure")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(11))
+        }
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // Within 15s, maxWidth=320, maxWidth=600, maxHeight=480, and sizeless URL send nothing.
+        clock.advance(by: 14.5)
+        for key in [keyW320, keyW600, keyH480, keyNoSize] {
+            do {
+                _ = try await coordinator.load(for: key)
+                XCTFail("Expected cached failure for \(key.canonicalURLString)")
+            } catch let error as StubError {
+                XCTAssertEqual(error, .transient(11))
+            }
+        }
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // After 15s, maxWidth=600 sends one request and fails again, holding back maxWidth=320.
+        clock.advance(by: 0.5)
+        do {
+            _ = try await coordinator.load(for: keyW600)
+            XCTFail("Expected second failure")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(22))
+        }
+        XCTAssertEqual(calls.value, 2)
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        clock.advance(by: 10)
+        do {
+            _ = try await coordinator.load(for: keyW320)
+            XCTFail("Expected cached second failure for maxWidth=320")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(22))
+        }
+        XCTAssertEqual(calls.value, 2)
+
+        // After second 15s window, maxWidth=600 sends one request and succeeds, clearing the failure.
+        clock.advance(by: 5)
+        let okW600 = try await coordinator.load(for: keyW600)
+        XCTAssertEqual(okW600, "ok-480-3")
+        XCTAssertEqual(calls.value, 3)
+        XCTAssertEqual(coordinator.negativeEntryCount, 0)
+
+        let okW320 = try await coordinator.load(for: keyW320)
+        XCTAssertEqual(okW320, "ok-360-4")
+        XCTAssertEqual(calls.value, 4)
+
+        // URL with only maxWidth matches bare URL without query string (no trailing '?').
+        let bareCalls = AtomicCounter()
+        let bareCoordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 8,
+            clock: { clock.now() },
+            loader: { _ in
+                bareCalls.increment()
+                throw StubError.transient(33)
+            }
+        )
+        let onlyWidth = ImageRequestKey(
+            url: makeURL("/Items/item-bare/Images/Primary?maxWidth=320"),
+            maxPixel: 360
+        )
+        let bare = ImageRequestKey(
+            url: makeURL("/Items/item-bare/Images/Primary"),
+            maxPixel: 480
+        )
+        do {
+            _ = try await bareCoordinator.load(for: onlyWidth)
+            XCTFail("Expected failure")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(33))
+        }
+        do {
+            _ = try await bareCoordinator.load(for: bare)
+            XCTFail("Expected cached failure for bare URL")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(33))
+        }
+        XCTAssertEqual(bareCalls.value, 1)
+        XCTAssertEqual(bareCoordinator.negativeEntryCount, 1)
+    }
+
+    func testSizeIndependentNegativeCache_DifferentDimensionsStaySeparateAndBoundAppliesToAddresses() async throws {
+        let clock = TestClock(13_000)
+        let callsByKey = LockedKeyCounter()
+
+        let base = ImageRequestKey(
+            url: makeURL("/Items/item-a/Images/Primary?api_key=tok-1&maxWidth=320&tag=tag-1"),
+            maxPixel: 360,
+            version: "v1",
+            sessionScope: "scope-1"
+        )
+        let baseOtherSize = ImageRequestKey(
+            url: makeURL("/Items/item-a/Images/Primary?api_key=tok-1&maxWidth=640&tag=tag-1"),
+            maxPixel: 480,
+            version: "v1",
+            sessionScope: "scope-1"
+        )
+        let diffTag = ImageRequestKey(
+            url: makeURL("/Items/item-a/Images/Primary?api_key=tok-1&maxWidth=480&tag=tag-2"),
+            maxPixel: 480,
+            version: "v1",
+            sessionScope: "scope-1"
+        )
+        let diffItem = ImageRequestKey(
+            url: makeURL("/Items/item-b/Images/Primary?api_key=tok-1&maxWidth=480&tag=tag-1"),
+            maxPixel: 480,
+            version: "v1",
+            sessionScope: "scope-1"
+        )
+        let diffImageType = ImageRequestKey(
+            url: makeURL("/Items/item-a/Images/Backdrop?api_key=tok-1&maxWidth=480&tag=tag-1"),
+            maxPixel: 480,
+            version: "v1",
+            sessionScope: "scope-1"
+        )
+        let diffToken = ImageRequestKey(
+            url: makeURL("/Items/item-a/Images/Primary?api_key=tok-2&maxWidth=480&tag=tag-1"),
+            maxPixel: 480,
+            version: "v1",
+            sessionScope: "scope-1"
+        )
+        let diffVersion = ImageRequestKey(
+            url: makeURL("/Items/item-a/Images/Primary?api_key=tok-1&maxWidth=480&tag=tag-1"),
+            maxPixel: 480,
+            version: "v2",
+            sessionScope: "scope-1"
+        )
+        let diffScope = ImageRequestKey(
+            url: makeURL("/Items/item-a/Images/Primary?api_key=tok-1&maxWidth=480&tag=tag-1"),
+            maxPixel: 480,
+            version: "v1",
+            sessionScope: "scope-2"
+        )
+
+        let coordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 2,
+            clock: { clock.now() },
+            loader: { key in
+                let count = callsByKey.increment(key)
+                if key == base || key == baseOtherSize {
+                    throw StubError.transient(count)
+                }
+                if key.canonicalURLString.contains("/Items/bound-") {
+                    throw StubError.transient(count)
+                }
+                return "ok-\(key.storageKey)"
+            }
+        )
+
+        // Fail base at 360.
+        do {
+            _ = try await coordinator.load(for: base)
+            XCTFail("Expected base failure")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(1))
+        }
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // All distinct addresses (tag, item id, image type, token, version, session scope) succeed immediately.
+        for distinctKey in [diffTag, diffItem, diffImageType, diffToken, diffVersion, diffScope] {
+            let value = try await coordinator.load(for: distinctKey)
+            XCTAssertEqual(value, "ok-\(distinctKey.storageKey)")
+            XCTAssertEqual(callsByKey.count(for: distinctKey), 1)
+        }
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // Base in another size is still held back.
+        do {
+            _ = try await coordinator.load(for: baseOtherSize)
+            XCTFail("Expected cached base failure at other size")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(1))
+        }
+        XCTAssertEqual(callsByKey.count(for: baseOtherSize), 0)
+
+        // Upper limit (2) applies to addresses without size: two more failing addresses evict base.
+        let bound2_360 = ImageRequestKey(
+            url: makeURL("/Items/bound-2/Images/Primary?api_key=tok-1&maxWidth=320&tag=t1"),
+            maxPixel: 360
+        )
+        let bound2_480 = ImageRequestKey(
+            url: makeURL("/Items/bound-2/Images/Primary?api_key=tok-1&maxWidth=600&tag=t1"),
+            maxPixel: 480
+        )
+        let bound3_360 = ImageRequestKey(
+            url: makeURL("/Items/bound-3/Images/Primary?api_key=tok-1&maxWidth=320&tag=t1"),
+            maxPixel: 360
+        )
+        let bound3_480 = ImageRequestKey(
+            url: makeURL("/Items/bound-3/Images/Primary?api_key=tok-1&maxWidth=600&tag=t1"),
+            maxPixel: 480
+        )
+
+        clock.advance(by: 1)
+        do { _ = try await coordinator.load(for: bound2_360); XCTFail("Expected failure") } catch is StubError {}
+        XCTAssertEqual(coordinator.negativeEntryCount, 2)
+
+        clock.advance(by: 1)
+        do { _ = try await coordinator.load(for: bound3_360); XCTFail("Expected failure") } catch is StubError {}
+        XCTAssertEqual(coordinator.negativeEntryCount, 2)
+
+        // bound2 and bound3 are cached across sizes; base was evicted so baseOtherSize now invokes loader.
+        do { _ = try await coordinator.load(for: bound2_480); XCTFail("Expected cached failure") } catch is StubError {}
+        do { _ = try await coordinator.load(for: bound3_480); XCTFail("Expected cached failure") } catch is StubError {}
+        XCTAssertEqual(callsByKey.count(for: bound2_480), 0)
+        XCTAssertEqual(callsByKey.count(for: bound3_480), 0)
+
+        do { _ = try await coordinator.load(for: baseOtherSize); XCTFail("Expected fresh failure") } catch is StubError {}
+        XCTAssertEqual(callsByKey.count(for: baseOtherSize), 1)
+        XCTAssertEqual(coordinator.negativeEntryCount, 2)
+    }
+
+    func testConcurrentDifferentSizes_OneFailsWhileOtherStillSucceedsAndClearsFailure() async throws {
+        let clock = TestClock(14_000)
+        let observer = WaiterObserver()
+        let started360 = AsyncGate<Void>()
+        let started480 = AsyncGate<Void>()
+        let gate360 = AsyncGate<String>()
+        let gate480 = AsyncGate<String>()
+        let calls = AtomicCounter()
+
+        defer {
+            gate360.fail(with: CancellationError())
+            gate480.fail(with: CancellationError())
+        }
+
+        let key360 = ImageRequestKey(
+            url: makeURL("/Items/item-race/Images/Primary?api_key=tok-1&maxWidth=320&tag=t1"),
+            maxPixel: 360
+        )
+        let key480 = ImageRequestKey(
+            url: makeURL("/Items/item-race/Images/Primary?api_key=tok-1&maxWidth=600&tag=t1"),
+            maxPixel: 480
+        )
+        let key720 = ImageRequestKey(
+            url: makeURL("/Items/item-race/Images/Primary?api_key=tok-1&maxWidth=900&tag=t1"),
+            maxPixel: 720
+        )
+
+        let coordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 16,
+            clock: { clock.now() },
+            onWaitersChanged: { key, count in
+                observer.record(key: key, count: count)
+            },
+            loader: { key in
+                let call = calls.increment()
+                if call <= 2 && key == key360 {
+                    started360.open(with: ())
+                    return try await gate360.wait()
+                }
+                if call <= 2 && key == key480 {
+                    started480.open(with: ())
+                    return try await gate480.wait()
+                }
+                return "after-clear-\(key.maxPixel)-\(call)"
+            }
+        )
+
+        let t360 = Task { try await coordinator.load(for: key360) }
+        let t480 = Task { try await coordinator.load(for: key480) }
+        defer {
+            t360.cancel()
+            t480.cancel()
+        }
+
+        guard try await requireWaiterCount(observer, for: key360, count: 1, waitingFor: "key360 waiter") else { return }
+        guard try await requireWaiterCount(observer, for: key480, count: 1, waitingFor: "key480 waiter") else { return }
+        guard try await requireGate(started360, waitingFor: "key360 loader start") != nil else { return }
+        guard try await requireGate(started480, waitingFor: "key480 loader start") != nil else { return }
+        XCTAssertEqual(coordinator.inFlightCount, 2)
+        XCTAssertEqual(calls.value, 2)
+
+        // Size 360 fails while size 480 is still running.
+        gate360.fail(with: StubError.transient(77))
+        do {
+            guard try await requireValue(of: t360, waitingFor: "key360 failure") != nil else { return }
+            XCTFail("Expected key360 to fail")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(77))
+        }
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+        XCTAssertEqual(coordinator.inFlightCount, 1)
+        XCTAssertEqual(coordinator.waiterCount(for: key480), 1)
+
+        // A brand-new load for a third size sees the recorded failure immediately.
+        do {
+            _ = try await coordinator.load(for: key720)
+            XCTFail("Expected key720 to hit negative cache")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(77))
+        }
+        XCTAssertEqual(calls.value, 2)
+
+        // Already-running size 480 finishes with success and removes the recorded failure.
+        gate480.open(with: "img-480-ok")
+        guard let result480 = try await requireValue(of: t480, waitingFor: "key480 success") else { return }
+        XCTAssertEqual(result480, "img-480-ok")
+        XCTAssertEqual(coordinator.inFlightCount, 0)
+        XCTAssertEqual(coordinator.negativeEntryCount, 0)
+
+        // Subsequent load for 360 is no longer held back.
+        let reloaded360 = try await coordinator.load(for: key360)
+        XCTAssertEqual(reloaded360, "after-clear-360-3")
+        XCTAssertEqual(calls.value, 3)
+    }
+
+    func testConcurrentDifferentSizes_CancelledRunningSizeDoesNotClearRecordedFailure() async throws {
+        let clock = TestClock(15_000)
+        let observer = WaiterObserver()
+        let started360 = AsyncGate<Void>()
+        let started480 = AsyncGate<Void>()
+        let gate360 = AsyncGate<String>()
+        let gate480 = CancellableGate<String>()
+        let calls = AtomicCounter()
+
+        defer { gate360.fail(with: CancellationError()) }
+
+        let key360 = ImageRequestKey(
+            url: makeURL("/Items/item-race-cancel/Images/Primary?api_key=tok-1&tag=t1"),
+            maxPixel: 360
+        )
+        let key480 = ImageRequestKey(
+            url: makeURL("/Items/item-race-cancel/Images/Primary?api_key=tok-1&tag=t1"),
+            maxPixel: 480
+        )
+
+        let coordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 16,
+            clock: { clock.now() },
+            onWaitersChanged: { key, count in
+                observer.record(key: key, count: count)
+            },
+            loader: { key in
+                calls.increment()
+                if key == key360 {
+                    started360.open(with: ())
+                    return try await gate360.wait()
+                }
+                started480.open(with: ())
+                return try await gate480.wait()
+            }
+        )
+
+        let t360 = Task { try await coordinator.load(for: key360) }
+        let t480 = Task { try await coordinator.load(for: key480) }
+        defer {
+            t360.cancel()
+            t480.cancel()
+        }
+
+        guard try await requireWaiterCount(observer, for: key360, count: 1, waitingFor: "key360 waiter") else { return }
+        guard try await requireWaiterCount(observer, for: key480, count: 1, waitingFor: "key480 waiter") else { return }
+        guard try await requireGate(started360, waitingFor: "key360 start") != nil else { return }
+        guard try await requireGate(started480, waitingFor: "key480 start") != nil else { return }
+
+        gate360.fail(with: StubError.transient(88))
+        do {
+            guard try await requireValue(of: t360, waitingFor: "key360 failure") != nil else { return }
+            XCTFail("Expected key360 failure")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(88))
+        }
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        t480.cancel()
+        do {
+            guard try await requireValue(of: t480, waitingFor: "key480 cancellation") != nil else { return }
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(coordinator.inFlightCount, 0)
+        XCTAssertEqual(coordinator.negativeEntryCount, 1)
+
+        // Recorded failure from 360 still holds back 480 within 15s.
+        do {
+            _ = try await coordinator.load(for: key480)
+            XCTFail("Expected cached failure after cancelled 480")
+        } catch let error as StubError {
+            XCTAssertEqual(error, .transient(88))
+        }
+        XCTAssertEqual(calls.value, 2)
+    }
 }
 
 private final class LockedKeyCounter: @unchecked Sendable {

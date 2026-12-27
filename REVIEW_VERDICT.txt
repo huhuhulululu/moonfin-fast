@@ -1,0 +1,11 @@
+VERDICT: APPROVE
+NONCE: c0dad00e538a355773c01273
+SHA: c53166955464fcc481c1452db7c53f3d30ac0f6d
+Task text and original goal match; no goal departure.
+Receipt c53166955464fcc481c1452db7c53f3d30ac0f6d is one commit on BASE 8cceb7e3896458a18fd23652a22572add7cc43e0 and changes only the allowed files.
+Negative cache is keyed by canonical URL without maxWidth/maxHeight plus version and sessionScope; maxPixel stays on in-flight and storage keys. Failures hold back other sizes for 15 seconds; success clears the address; cancel records nothing.
+PR 38 fallback, tagged URLs, and placeholder states are kept. VeleImageURLs documents that the app builds image addresses there with a guaranteed tag, unlike VeleClient.imageURL.
+Ordered tests cover fixed-clock size sharing, maxWidth/maxHeight sharing, isolation by tag/item/type/token/version/scope, concurrent sizes, and real 127.0.0.1 HTTP 404 loads for series primary and parent backdrop plus a no-image item.
+Verify: swift build passed. ImageRequestCoordinator: 20 tests, 0 failures. ImageURLs: 14 tests, 0 failures. VeleCoreUnitTests.testImageURLSelection passed.
+On this Linux review VM, swift test --filter VeleTests.RemoteImage ran 0 tests because VeleTests is macOS-only. On macOS at the same SHA the same command ran 16 RemoteImage tests, including the three real HTTP 404 cases, with 0 failures.
+Notes: the diff is larger than the size estimate; decode failure sharing across sizes has no dedicated test, while the coordinator records any non-cancellation error; PR 38 RemoteImageTests gained Darwin import and extra SyntheticLoadError cases for the new HTTP pipeline, and the existing test methods are unchanged.

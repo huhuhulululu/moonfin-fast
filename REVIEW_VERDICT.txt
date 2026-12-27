@@ -1,0 +1,6 @@
+VERDICT: APPROVE
+NONCE: 8139ad969f608aa86609c33f
+SHA: dad0c9ec2c141478b2a87a4958fb479fc36a49ba
+Task text matches the original goal. This revision adds only the six allowed files. LanguageTag treats case, end spaces, and underscore or hyphen as equivalent; invalid tags and und/mul/mis/zxx match nothing; ISO 639-1 and both 639-2 codes alias for the required languages; exact, same-language, and different-script levels include Chinese Hans/Hant inference. SubtitleLanguageSelection keeps the PR 30 public type and function and returns the first track of the best level. Audio reading skips non-audio, external, and non-whole Index entries, sorts by Index, and returns an empty list for a missing or broken MediaStreams value. Audio choice prefers the default track at the best level, then falls back to default or first. The five PR 30 subtitle tests are unchanged. Hosted CI on this SHA passed Linux core tests, including LanguageTagTests, SubtitleLanguageSelectionTests, and AudioTrackSelectionTests, and the macOS build.
+NOTE: The diff is 978 lines against the "about 700 lines" size note.
+NOTE: AudioTrackSelection imports CoreFoundation to separate JSON booleans from numeric 0 and 1; Linux and macOS CI both compiled that import.

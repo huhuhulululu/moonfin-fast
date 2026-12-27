@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: a64df204d848a0512ca81c72
+SHA: f0052964c2938788deada2efa6c85844db0f11d1
+Task text matches the original goal.
+The revision changes only the eight allowed files, keeps PR 49 tests, and makes each home error banner button one content Tab stop ahead of the rows or the full page.
+Banner buttons take focus without depending on a plain Button, Return or Space runs the same action as a click, the focus ring matches a card, and the banner is scrolled into view. Full-page Return or Space retries after a failed load, refreshes when there is no content, and does nothing while loading. Banners stay outside the full-page focus view, and Return in the sidebar still goes to the full page when a banner is shown above it.
+Model tests cover none, one, and two banners with rows and without. Window tests send key events for points 2, 3, 5, 6 and 7 with full keyboard access reported off and on, including 重试 above rows.
+Core Verify commands passed on this host: swift build; VeleCoreTests.HomeSidebarModel (12 tests); VeleCoreTests.HomeErrorPresentation (10 tests).
+Note: this Linux host cannot build the macOS Vele target, so the VeleTests Verify filters ran zero tests. Hosted CI runs the full suite.
+Note: testFocusedBannerButtonRendersVisibleFocusRing checks the banner focus ring only under the process default keyboard-access value; the ordered window flows already cover both reported states.

@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 7636c6541404019a7e77ea27
+SHA: 63c64f370da6a1ffd147738bdb537cdea23a5eef
+Task text matches the original goal.
+onWaitersChanged is invoked under the coordinator lock after a waiter registers, cancels, or the shared load finishes, so counts for a key are delivered in change order. The hook comment states that it runs while the lock is held and must not re-enter the coordinator or block.
+Verify: swift build --target VeleCore passed. Verify: swift test --filter VeleCoreTests.ImageRequestCoordinatorTests passed (14 tests).
+Note: testOnWaitersChanged_reportsUnitStepsEndingAtZeroDuringConcurrentRegisterAndCancel waits until all 24 callers have registered before cancelling them, so register and cancel do not overlap. The recorded sequence still requires unit steps and a final count of 0.
+Note: completeLoad notifies 0 under the lock; no assertion separately pins finished-load notification order.

@@ -54,7 +54,19 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "not found"})
             if parent == 'lib1':
                 return self._send(200, [item("m2", "item-2", "Movie", ProductionYear=2023, ImageTags={"Primary": "tagB"})])
-            return self._send(200, [item("e2", "item-2", "Episode", SeriesId="s1", ParentIndexNumber=1, IndexNumber=2)])
+            return self._send(200, [
+                item("e2", "item-2", "Episode", SeriesId="s1", SeriesName="series-1",
+                     ParentIndexNumber=1, IndexNumber=2, SeriesPrimaryImageTag="sp1"),
+                item("m-own", "item-own-primary", "Movie", ProductionYear=2024,
+                     ImageTags={"Primary": "tagOwn"}, BackdropImageTags=["bdOwn"]),
+                item("e-pthumb", "item-parent-thumb", "Episode", SeriesId="s1",
+                     ParentIndexNumber=1, IndexNumber=3,
+                     ParentThumbItemId="s1", ParentThumbImageTag="pt2"),
+                item("e-pbackdrop", "item-parent-backdrop", "Episode", SeriesId="s1",
+                     ParentIndexNumber=1, IndexNumber=4,
+                     ParentBackdropItemId="s1", ParentBackdropImageTags=["pb1", "pb2"]),
+                item("m-notags", "item-no-tags", "Movie", ProductionYear=2020),
+            ])
         if p == '/Users/fixture/Items/Latest':
             return self._send(200, [item("e3", "item-3", "Episode", SeriesId="s1", ParentIndexNumber=1, IndexNumber=3)])
         if p == '/Users/fixture/Items':

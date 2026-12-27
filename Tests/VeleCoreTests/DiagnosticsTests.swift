@@ -32,7 +32,7 @@ private let posixSetsockopt = Glibc.setsockopt
 private let posixGetsockname = Glibc.getsockname
 #endif
 
-private final class LoopbackHTTPServer: @unchecked Sendable {
+final class LoopbackHTTPServer: @unchecked Sendable {
     struct Response: Sendable {
         let status: Int
         let body: Data
@@ -611,5 +611,152 @@ final class DiagnosticsTests: XCTestCase {
         let records = diag.snapshot().endpoints
         XCTAssertEqual(records.count, 500)
         XCTAssertTrue(records.allSatisfy { $0.name == "nextup" && $0.status == 200 })
+    }
+
+    func testClientRecordsDamaged200AsMinusOneAndEmpty2xxWithStatus() async throws {
+        final class ModeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var publicInfoResponse: LoopbackHTTPServer.Response = .text(200, "{damaged")
+            var loginResponse: LoopbackHTTPServer.Response = .text(200, "{damaged")
+
+            func setPublicInfo(_ response: LoopbackHTTPServer.Response) {
+                lock.withLock { publicInfoResponse = response }
+            }
+
+            func getPublicInfo() -> LoopbackHTTPServer.Response {
+                lock.withLock { publicInfoResponse }
+            }
+
+            func setLogin(_ response: LoopbackHTTPServer.Response) {
+                lock.withLock { loginResponse = response }
+            }
+
+            func getLogin() -> LoopbackHTTPServer.Response {
+                lock.withLock { loginResponse }
+            }
+        }
+
+        let box = ModeBox()
+        let server = try LoopbackHTTPServer { method, target in
+            let path = target.split(separator: "?", maxSplits: 1).first.map(String.init) ?? target
+            switch (method, path) {
+            case ("GET", "/Users/u1/Views"):
+                return .text(200, "{damaged")
+            case ("GET", "/Users/u1/Items/empty-200"):
+                return .text(200, "")
+            case ("GET", "/Users/u1/Items/empty-204"):
+                return .text(204, "")
+            case ("POST", "/Users/u1/FavoriteItems/damaged"):
+                return .text(200, "{damaged")
+            case ("POST", "/Users/u1/FavoriteItems/dup-keys"):
+                return .text(200, "{\"IsFavorite\":true,\"IsFavorite\":false}")
+            case ("POST", "/Users/u1/FavoriteItems/empty-204"):
+                return .text(204, "")
+            case ("GET", "/System/Info/Public"):
+                return box.getPublicInfo()
+            case ("POST", "/Users/AuthenticateByName"):
+                return box.getLogin()
+            default:
+                return .text(404, "missing")
+            }
+        }
+        defer { server.stop() }
+
+        let diag = VeleDiagnostics()
+        let session = VeleSession(
+            serverURL: server.baseURL.absoluteString,
+            serverName: "Local",
+            serverId: "srv",
+            userId: "u1",
+            userName: "u1",
+            token: "t1"
+        )
+        let client = VeleClient(baseURL: server.baseURL, session: session, deviceId: "d1", diagnostics: diag)
+
+        // 1. request: damaged 200 throws and records -1; empty 200 and 204 succeed with their status.
+        do {
+            _ = try await client.views()
+            XCTFail("Expected damaged 200 JSON to throw")
+        } catch {}
+
+        let empty200 = try await client.request("GET", "/Users/u1/Items/empty-200")
+        XCTAssertTrue((empty200 as? [String: Any])?.isEmpty == true)
+
+        let empty204 = try await client.request("GET", "/Users/u1/Items/empty-204")
+        XCTAssertTrue((empty204 as? [String: Any])?.isEmpty == true)
+
+        // 2. confirmedWrite: damaged 200 and duplicate-key 200 throw and record -1; empty 204 records 204.
+        do {
+            _ = try await client.confirmedWrite("POST", "/Users/u1/FavoriteItems/damaged")
+            XCTFail("Expected damaged confirmedWrite 200 JSON to throw")
+        } catch {}
+
+        do {
+            _ = try await client.confirmedWrite("POST", "/Users/u1/FavoriteItems/dup-keys")
+            XCTFail("Expected duplicate-key confirmedWrite 200 JSON to throw")
+        } catch {}
+
+        let writeEmpty204 = try await client.confirmedWrite("POST", "/Users/u1/FavoriteItems/empty-204")
+        XCTAssertTrue((writeEmpty204 as? [String: Any])?.isEmpty == true)
+
+        // 3. publicInfo: damaged 200 returns [:] without throwing and records -1; empty 200/204 record status.
+        box.setPublicInfo(.text(200, "{damaged"))
+        let damagedInfo = try await VeleClient.publicInfo(baseURL: server.baseURL, deviceId: "d1", diagnostics: diag)
+        XCTAssertTrue(damagedInfo.isEmpty)
+
+        box.setPublicInfo(.text(200, ""))
+        let emptyInfo200 = try await VeleClient.publicInfo(baseURL: server.baseURL, deviceId: "d1", diagnostics: diag)
+        XCTAssertTrue(emptyInfo200.isEmpty)
+
+        box.setPublicInfo(.text(204, ""))
+        let emptyInfo204 = try await VeleClient.publicInfo(baseURL: server.baseURL, deviceId: "d1", diagnostics: diag)
+        XCTAssertTrue(emptyInfo204.isEmpty)
+
+        // 4. login: damaged 200 and 200 missing required fields throw and record -1.
+        box.setLogin(.text(200, "{damaged"))
+        do {
+            _ = try await VeleClient.login(
+                baseURL: server.baseURL,
+                username: "u1",
+                password: "pw",
+                deviceId: "d1",
+                diagnostics: diag
+            )
+            XCTFail("Expected damaged login 200 JSON to throw")
+        } catch {}
+
+        box.setLogin(.json(200, ["ServerId": "srv"]))
+        do {
+            _ = try await VeleClient.login(
+                baseURL: server.baseURL,
+                username: "u1",
+                password: "pw",
+                deviceId: "d1",
+                diagnostics: diag
+            )
+            XCTFail("Expected login missing AccessToken/User to throw")
+        } catch VeleError.decoding {
+            // Expected decoding error.
+        }
+
+        let records = diag.snapshot().endpoints
+        let expected: [(String, Int)] = [
+            ("views", -1),
+            ("item", 200),
+            ("item", 204),
+            ("other", -1),
+            ("other", -1),
+            ("other", 204),
+            ("public_info", -1),
+            ("public_info", 200),
+            ("public_info", 204),
+            ("login", -1),
+            ("login", -1),
+        ]
+        XCTAssertEqual(records.count, expected.count)
+        for (record, exp) in zip(records, expected) {
+            XCTAssertEqual(record.name, exp.0)
+            XCTAssertEqual(record.status, exp.1)
+        }
     }
 }

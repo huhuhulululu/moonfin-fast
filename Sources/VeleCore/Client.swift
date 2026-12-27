@@ -60,12 +60,18 @@ public final class VeleClient {
         }
         let (data, resp) = try await http.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
-        recordedStatus = httpResp.statusCode
-        guard (200..<300).contains(httpResp.statusCode) else {
-            throw VeleError.http(httpResp.statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
+        let statusCode = httpResp.statusCode
+        guard (200..<300).contains(statusCode) else {
+            recordedStatus = statusCode
+            throw VeleError.http(statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
         }
-        if data.isEmpty { return [String: Any]() }
-        return try JSONSerialization.jsonObject(with: data)
+        if data.isEmpty {
+            recordedStatus = statusCode
+            return [String: Any]()
+        }
+        let parsed = try JSONSerialization.jsonObject(with: data)
+        recordedStatus = statusCode
+        return parsed
     }
 
     /// 后续所有需要服务器明确确认结果的写入都通过此入口发送。
@@ -94,12 +100,18 @@ public final class VeleClient {
         defer { writes.finishTasksAndInvalidate() }
         let (data, response) = try await writes.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
-        recordedStatus = httpResponse.statusCode
-        guard (200..<300).contains(recordedStatus) else {
-            throw VeleError.http(recordedStatus, String(data: data.prefix(300), encoding: .utf8) ?? "")
+        let statusCode = httpResponse.statusCode
+        guard (200..<300).contains(statusCode) else {
+            recordedStatus = statusCode
+            throw VeleError.http(statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
         }
-        if data.isEmpty { return [String: Any]() }
-        return try decodeConfirmedWrite(data)
+        if data.isEmpty {
+            recordedStatus = statusCode
+            return [String: Any]()
+        }
+        let decoded = try decodeConfirmedWrite(data)
+        recordedStatus = statusCode
+        return decoded
     }
 
     public static func publicInfo(
@@ -122,13 +134,25 @@ public final class VeleClient {
         var req = URLRequest(url: url)
         req.setValue(veleAuthHeader(token: nil, deviceId: deviceId), forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
-        if let httpResp = resp as? HTTPURLResponse {
-            recordedStatus = httpResp.statusCode
+        guard let httpResp = resp as? HTTPURLResponse else {
+            throw VeleError.http(-1, "")
         }
-        guard let httpResp = resp as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode) else {
-            throw VeleError.http((resp as? HTTPURLResponse)?.statusCode ?? -1, "")
+        let statusCode = httpResp.statusCode
+        guard (200..<300).contains(statusCode) else {
+            recordedStatus = statusCode
+            throw VeleError.http(statusCode, "")
         }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if data.isEmpty {
+            recordedStatus = statusCode
+            return [:]
+        }
+        do {
+            let parsed = try JSONSerialization.jsonObject(with: data)
+            recordedStatus = statusCode
+            return parsed as? [String: Any] ?? [:]
+        } catch {
+            return [:]
+        }
     }
 
     public static func login(
@@ -164,9 +188,10 @@ public final class VeleClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: ["Username": username, "Pw": password])
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse else { throw VeleError.http(-1, "无响应") }
-        recordedStatus = httpResp.statusCode
-        guard (200..<300).contains(httpResp.statusCode) else {
-            throw VeleError.http(httpResp.statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
+        let statusCode = httpResp.statusCode
+        guard (200..<300).contains(statusCode) else {
+            recordedStatus = statusCode
+            throw VeleError.http(statusCode, String(data: data.prefix(300), encoding: .utf8) ?? "")
         }
         guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = j["AccessToken"] as? String,
@@ -176,6 +201,7 @@ public final class VeleClient {
         }
         let userName = (user["Name"] as? String) ?? username
         let serverId = (j["ServerId"] as? String) ?? ""
+        recordedStatus = statusCode
         recordLogin()
 
         var serverName = baseURL.host ?? baseURL.absoluteString

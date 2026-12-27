@@ -41,6 +41,7 @@ public struct VeleHomeSnapshot: Sendable {
     public let isLoading: Bool
     public let fromCache: Bool
     public let errorMessage: String?
+    public let refreshFailures: [String]
 
     public init(
         generation: UInt64,
@@ -49,7 +50,8 @@ public struct VeleHomeSnapshot: Sendable {
         libraries: [VeleItem],
         isLoading: Bool,
         fromCache: Bool,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        refreshFailures: [String] = []
     ) {
         self.generation = generation
         self.session = session
@@ -58,6 +60,7 @@ public struct VeleHomeSnapshot: Sendable {
         self.isLoading = isLoading
         self.fromCache = fromCache
         self.errorMessage = errorMessage
+        self.refreshFailures = refreshFailures
     }
 }
 
@@ -67,6 +70,7 @@ public struct VeleHomeState: Sendable {
     public private(set) var isLoading: Bool = false
     public private(set) var homeError: String?
     public private(set) var otherError: String?
+    public private(set) var refreshFailures: [String] = []
 
     public var errorText: String? {
         otherError ?? homeError
@@ -77,13 +81,15 @@ public struct VeleHomeState: Sendable {
         libraries: [VeleItem] = [],
         isLoading: Bool = false,
         homeError: String? = nil,
-        otherError: String? = nil
+        otherError: String? = nil,
+        refreshFailures: [String] = []
     ) {
         self.rows = rows
         self.libraries = libraries
         self.isLoading = isLoading
         self.homeError = homeError
         self.otherError = otherError
+        self.refreshFailures = refreshFailures
     }
 
     @discardableResult
@@ -96,6 +102,7 @@ public struct VeleHomeState: Sendable {
         libraries = snapshot.libraries
         isLoading = snapshot.isLoading
         homeError = snapshot.errorMessage
+        refreshFailures = snapshot.refreshFailures
         return true
     }
 
@@ -109,6 +116,7 @@ public struct VeleHomeState: Sendable {
         isLoading = false
         homeError = nil
         otherError = nil
+        refreshFailures = []
     }
 }
 
@@ -262,6 +270,7 @@ public final class VeleHomeController: @unchecked Sendable {
     private var isLoading = false
     private var fromCache = false
     private var errorMessage: String?
+    private var refreshFailures: [String] = []
 
     private var refreshTask: Task<Void, Never>?
     private var activeChildTasks: [String: Task<Void, Never>] = [:]
@@ -393,6 +402,7 @@ public final class VeleHomeController: @unchecked Sendable {
             isLoading = false
             fromCache = false
             errorMessage = nil
+            refreshFailures = []
 
             if clearCache, let oldSession {
                 cache.clear(session: oldSession)
@@ -421,7 +431,8 @@ public final class VeleHomeController: @unchecked Sendable {
             libraries: libraries,
             isLoading: isLoading,
             fromCache: fromCache,
-            errorMessage: errorMessage
+            errorMessage: errorMessage,
+            refreshFailures: refreshFailures
         )
     }
 
@@ -451,6 +462,7 @@ public final class VeleHomeController: @unchecked Sendable {
         self.isLoading = true
         self.fromCache = fromCache
         self.errorMessage = nil
+        self.refreshFailures = []
 
         let initialSnapshot = makeSnapshotLocked()
         yieldSnapshotLocked(initialSnapshot)
@@ -523,8 +535,10 @@ public final class VeleHomeController: @unchecked Sendable {
         var activeLibraries = initialLibraries
         var hasFreshViews = false
         var viewsDone = false
+        var viewsOutcome: Bool?
         var viewsError: Error?
         var didReceiveFreshData = false
+        var rowOutcomes: [String: Bool] = [:]
 
         var pendingQueue: [PendingRowJob] = [.resume, .nextUp]
         for lib in VeleHomeLoader.eligibleLibraries(initialLibraries) {
@@ -607,6 +621,26 @@ public final class VeleHomeController: @unchecked Sendable {
             return rowsById[key]?.title ?? key
         }
 
+        func computeRefreshFailures() -> [String] {
+            var failures: [String] = []
+            if viewsOutcome != true {
+                failures.append("views")
+            }
+            if rowOutcomes[VeleHomeLoader.resumeRowId] != true {
+                failures.append(VeleHomeLoader.resumeRowId)
+            }
+            if rowOutcomes[VeleHomeLoader.nextUpRowId] != true {
+                failures.append(VeleHomeLoader.nextUpRowId)
+            }
+            for (index, lib) in VeleHomeLoader.eligibleLibraries(activeLibraries).enumerated() {
+                let key = VeleHomeLoader.latestRowId(for: lib.id)
+                if rowOutcomes[key] != true {
+                    failures.append("\(VeleHomeLoader.latestRowPrefix)\(index)")
+                }
+            }
+            return failures
+        }
+
         @discardableResult
         func commitState(
             orderedRows: [VeleHomeRow],
@@ -615,13 +649,15 @@ public final class VeleHomeController: @unchecked Sendable {
             finished: Bool,
             errorMsg: String?
         ) -> Bool {
-            lock.withLock {
+            let finalFailures = finished ? computeRefreshFailures() : []
+            return lock.withLock {
                 guard self.generation == gen, self.session == session else { return false }
                 self.libraries = activeLibraries
                 self.rows = orderedRows
                 self.isLoading = !finished
                 self.fromCache = false
                 self.errorMessage = errorMsg
+                self.refreshFailures = finalFailures
                 if saveLibraries {
                     cache.saveLibraries(activeLibraries, session: session)
                 }
@@ -646,6 +682,7 @@ public final class VeleHomeController: @unchecked Sendable {
 
                     switch result {
                     case .success(let freshLibraries):
+                        viewsOutcome = true
                         didReceiveFreshData = true
                         hasFreshViews = true
                         activeLibraries = freshLibraries
@@ -711,6 +748,7 @@ public final class VeleHomeController: @unchecked Sendable {
                         }
 
                     case .failure(let error):
+                        viewsOutcome = false
                         viewsError = error
                         let ordered = buildOrderedRows()
                         let finished = viewsDone && inFlightRowKeys.isEmpty && pendingQueue.isEmpty
@@ -744,6 +782,7 @@ public final class VeleHomeController: @unchecked Sendable {
                     if allowed {
                         switch result {
                         case .success(let items):
+                            rowOutcomes[key] = true
                             didReceiveFreshData = true
                             if items.isEmpty {
                                 rowsById.removeValue(forKey: key)
@@ -755,6 +794,7 @@ public final class VeleHomeController: @unchecked Sendable {
                                 )
                             }
                         case .failure:
+                            rowOutcomes[key] = false
                             break
                         }
                     }

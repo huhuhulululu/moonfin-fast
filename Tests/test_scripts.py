@@ -173,7 +173,7 @@ pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex("{VALID_PNG_HEX}"))
 pathlib.Path(sys.argv[2]).write_text(json.dumps({{
     "pid": os.getpid(),
     "binarySha256": os.getenv("REPORT_SHA") or hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
-    "window": {{"visible": True}}, "home": {{"rows": [{{"failedImages": 0}}]}}
+    "window": {{"visible": True}}, "home": {{"rows": [{{"failedImages": 0}}], "refreshFailures": []}}
 }}))
 ''')
         candidate.chmod(0o755)
@@ -513,7 +513,7 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps({{
     "pid": os.getpid(),
     "binarySha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
     "window": {{"visible": True, "width": 800, "height": 600}},
-    "home": {{"rows": [{{"failedImages": 0}}]}},
+    "home": {{"rows": [{{"failedImages": 0}}], "refreshFailures": []}},
 }}))
 ''',
         )
@@ -525,6 +525,79 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps({{
         self.assertIs(report["pass"], True)
         expected_sha = hashlib.sha256((app / "Contents/MacOS/Vele").read_bytes()).hexdigest()
         self.assertEqual(report["binarySha256"], expected_sha)
+
+    def test_accept_home_refresh_check(self):
+        good_rows = [
+            {
+                "id": "latest-0",
+                "items": 2,
+                "realPosters": 2,
+                "placeholders": 0,
+                "failedImages": 0,
+            }
+        ]
+        cases = [
+            ("views_failure", {"rows": good_rows, "refreshFailures": ["views"]}, None, False),
+            ("resume_failure", {"rows": good_rows, "refreshFailures": ["resume"]}, None, False),
+            ("latest0_failure", {"rows": good_rows, "refreshFailures": ["latest-0"]}, None, False),
+            ("empty_list", {"rows": good_rows, "refreshFailures": []}, None, True),
+            ("missing_field", {"rows": good_rows}, None, False),
+            ("null_field", {"rows": good_rows, "refreshFailures": None}, None, False),
+            ("string_field", {"rows": good_rows, "refreshFailures": ""}, None, False),
+            ("dict_field", {"rows": good_rows, "refreshFailures": {}}, None, False),
+            ("int_field", {"rows": good_rows, "refreshFailures": 0}, None, False),
+            (
+                "refresh_failed_images_failed_1",
+                {"rows": good_rows, "refreshFailures": ["latest-0"]},
+                {"memory": 0, "disk": 0, "network": 2, "failed": 1, "placeholder": 0},
+                False,
+            ),
+            (
+                "refresh_ok_images_failed_1",
+                {"rows": good_rows, "refreshFailures": []},
+                {"memory": 0, "disk": 0, "network": 2, "failed": 1, "placeholder": 0},
+                True,
+            ),
+        ]
+
+        for name, home_payload, images_payload, expected_pass in cases:
+            with self.subTest(case=name):
+                home_json = json.dumps(home_payload)
+                images_json = json.dumps(images_payload)
+                app = self.make_candidate_app(
+                    f"HomeRefresh-{name}.app",
+                    f'''#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+assert sys.argv[1] == "--selftest" and sys.argv[3] == "--snapshot"
+pathlib.Path(sys.argv[4]).write_bytes(bytes.fromhex("{VALID_PNG_HEX}"))
+payload = {{
+    "pid": os.getpid(),
+    "binarySha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+    "window": {{"visible": True, "width": 800, "height": 600}},
+    "home": json.loads({home_json!r}),
+}}
+images = json.loads({images_json!r})
+if images is not None:
+    payload["images"] = images
+pathlib.Path(sys.argv[2]).write_text(json.dumps(payload))
+''',
+                )
+                accept_dir = self.root / f"accept-home-refresh-{name}"
+                accept_dir.mkdir()
+                result = self.run_accept_script(app, accept_dir)
+                self.assertEqual(
+                    result.returncode,
+                    0 if expected_pass else 1,
+                    result.stdout + result.stderr,
+                )
+                report = json.loads((accept_dir / "accept-result.json").read_text())
+                self.assertIs(report["pass"], expected_pass)
+                home_checks = [c for c in report["checks"] if c["name"] == "home refresh"]
+                self.assertEqual(len(home_checks), 1)
+                self.assertIs(home_checks[0]["pass"], expected_pass)
+                failed_img_checks = [c for c in report["checks"] if c["name"] == "failedImages <= 0"]
+                self.assertEqual(len(failed_img_checks), 1)
+                self.assertIs(failed_img_checks[0]["pass"], True)
 
     def test_promote_gate_script(self):
         backup = self.root / "ExistingBackup.app"

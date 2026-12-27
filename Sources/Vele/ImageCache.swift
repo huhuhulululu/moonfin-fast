@@ -98,6 +98,17 @@ final class ImageCache: @unchecked Sendable {
         }
     }
 
+    static func hasNonEmptyImageTag(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let queryItems = components.queryItems else {
+            return false
+        }
+        return queryItems.contains { item in
+            item.name.caseInsensitiveCompare("tag") == .orderedSame
+                && !(item.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+    }
+
     func image(for url: URL?, maxPixel: Int) async -> NSImage? {
         await image(for: url, maxPixel: maxPixel, version: nil, sessionScope: nil)
     }
@@ -143,7 +154,7 @@ final class ImageCache: @unchecked Sendable {
             if Self.isCancellationError(error) || Task.isCancelled {
                 return nil
             }
-            diagnostics.recordImage(outcome: .failed)
+            diagnostics.recordImage(outcome: Self.hasNonEmptyImageTag(url) ? .failed : .placeholder)
             return nil
         }
     }

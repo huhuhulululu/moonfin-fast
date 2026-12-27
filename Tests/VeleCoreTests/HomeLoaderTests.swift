@@ -2105,6 +2105,434 @@ final class HomeLoaderTests: XCTestCase {
             XCTAssertEqual(remainingObservers, 0, "Cancelled observer must be removed")
         }
     }
+
+    // MARK: - Refresh Failures Tracking
+
+    func testRefreshFailuresWithCachedRowsCoversEachEndpointAndSuccess() async throws {
+        let session = makeSession()
+        let lib0 = makeLibrary(id: "lib-0", name: "Library 0", collectionType: "movies")
+        let libMusic = makeLibrary(id: "lib-music", name: "Audio", collectionType: "music")
+        let lib1 = makeLibrary(id: "lib-1", name: "Library 1", collectionType: "tvshows")
+        let cachedLibraries = [lib0, libMusic, lib1]
+        let cachedRows = [
+            VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "cached-r")]),
+            VeleHomeRow(id: "nextup", title: "接下来", items: [makeItem(id: "cached-n", type: "Episode")]),
+            VeleHomeRow(id: "latest-lib-0", title: "最新 · Library 0", items: [makeItem(id: "cached-0")]),
+            VeleHomeRow(id: "latest-lib-1", title: "最新 · Library 1", items: [makeItem(id: "cached-1")]),
+        ]
+        let expectedRowIds = ["resume", "nextup", "latest-lib-0", "latest-lib-1"]
+        let syntheticError = NSError(
+            domain: "HomeLoaderTests",
+            code: 503,
+            userInfo: [NSLocalizedDescriptionKey: "synthetic failure"]
+        )
+
+        struct CaseSpec {
+            let name: String
+            let failViews: Bool
+            let failResume: Bool
+            let failNextUp: Bool
+            let failLib0: Bool
+            let failLib1: Bool
+            let expectedFailures: [String]
+            let expectsError: Bool
+        }
+
+        let cases: [CaseSpec] = [
+            CaseSpec(name: "views_fails", failViews: true, failResume: false, failNextUp: false, failLib0: false, failLib1: false, expectedFailures: ["views"], expectsError: true),
+            CaseSpec(name: "views_and_cached_lib1_fail", failViews: true, failResume: false, failNextUp: false, failLib0: false, failLib1: true, expectedFailures: ["views", "latest-1"], expectsError: true),
+            CaseSpec(name: "resume_fails", failViews: false, failResume: true, failNextUp: false, failLib0: false, failLib1: false, expectedFailures: ["resume"], expectsError: false),
+            CaseSpec(name: "nextup_fails", failViews: false, failResume: false, failNextUp: true, failLib0: false, failLib1: false, expectedFailures: ["nextup"], expectsError: false),
+            CaseSpec(name: "lib0_fails", failViews: false, failResume: false, failNextUp: false, failLib0: true, failLib1: false, expectedFailures: ["latest-0"], expectsError: false),
+            CaseSpec(name: "lib1_fails", failViews: false, failResume: false, failNextUp: false, failLib0: false, failLib1: true, expectedFailures: ["latest-1"], expectsError: false),
+            CaseSpec(name: "all_fail_canonical_order", failViews: true, failResume: true, failNextUp: true, failLib0: true, failLib1: true, expectedFailures: ["views", "resume", "nextup", "latest-0", "latest-1"], expectsError: true),
+            CaseSpec(name: "everything_succeeds", failViews: false, failResume: false, failNextUp: false, failLib0: false, failLib1: false, expectedFailures: [], expectsError: false),
+        ]
+
+        for spec in cases {
+            let (cache, root) = makeTempCache()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            cache.saveLibraries(cachedLibraries, session: session)
+            cache.saveHome(cachedRows, session: session)
+
+            let stub = StubHomeDataSource(
+                views: {
+                    if spec.failViews { throw syntheticError }
+                    return cachedLibraries
+                },
+                resume: { _ in
+                    if spec.failResume { throw syntheticError }
+                    return [self.makeItem(id: "fresh-r")]
+                },
+                nextUp: { _ in
+                    if spec.failNextUp { throw syntheticError }
+                    return [self.makeItem(id: "fresh-n", type: "Episode")]
+                },
+                latest: { parentId, _ in
+                    if parentId == "lib-0" && spec.failLib0 { throw syntheticError }
+                    if parentId == "lib-1" && spec.failLib1 { throw syntheticError }
+                    return [self.makeItem(id: "fresh-\(parentId)")]
+                }
+            )
+
+            let controller = VeleHomeController(cache: cache)
+            let initial = controller.activate(session: session, source: stub)
+            XCTAssertEqual(initial.refreshFailures, [], "initial snapshot must start empty for \(spec.name)")
+
+            await controller.waitForCurrentRefresh()
+            let finalSnapshot = controller.currentSnapshot()
+            XCTAssertFalse(finalSnapshot.isLoading, spec.name)
+            XCTAssertEqual(finalSnapshot.refreshFailures, spec.expectedFailures, spec.name)
+            XCTAssertEqual(finalSnapshot.rows.map(\.id), expectedRowIds, spec.name)
+            if spec.expectsError {
+                XCTAssertNotNil(finalSnapshot.errorMessage, spec.name)
+            } else {
+                XCTAssertNil(finalSnapshot.errorMessage, spec.name)
+            }
+            if spec.failResume {
+                XCTAssertEqual(finalSnapshot.rows.first(where: { $0.id == "resume" })?.items.map(\.id), ["cached-r"], spec.name)
+            }
+            if spec.failNextUp {
+                XCTAssertEqual(finalSnapshot.rows.first(where: { $0.id == "nextup" })?.items.map(\.id), ["cached-n"], spec.name)
+            }
+            if spec.failLib0 {
+                XCTAssertEqual(finalSnapshot.rows.first(where: { $0.id == "latest-lib-0" })?.items.map(\.id), ["cached-0"], spec.name)
+            }
+            if spec.failLib1 {
+                XCTAssertEqual(finalSnapshot.rows.first(where: { $0.id == "latest-lib-1" })?.items.map(\.id), ["cached-1"], spec.name)
+            }
+
+            // VeleHomeState passes refreshFailures through on applySnapshot and clears on reset.
+            var homeState = VeleHomeState()
+            XCTAssertTrue(homeState.applySnapshot(finalSnapshot))
+            XCTAssertEqual(homeState.refreshFailures, spec.expectedFailures, spec.name)
+            homeState.resetForSessionChange()
+            XCTAssertEqual(homeState.refreshFailures, [], spec.name)
+        }
+    }
+
+    func testRefreshFailuresRemovedLibrariesRecoveryAndLateFailureIsolation() async throws {
+        let session = makeSession()
+        let syntheticError = NSError(
+            domain: "HomeLoaderTests",
+            code: 500,
+            userInfo: [NSLocalizedDescriptionKey: "synthetic failure"]
+        )
+
+        // 1. Fault A: cached library answers 200 before views removes it, then the only current library fails.
+        do {
+            let (cache, root) = makeTempCache()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let removedLib = makeLibrary(id: "lib-removed", name: "Removed", collectionType: "movies")
+            let currentLib = makeLibrary(id: "lib-current", name: "Current", collectionType: "movies")
+            cache.saveLibraries([removedLib, currentLib], session: session)
+            cache.saveHome([
+                VeleHomeRow(id: "resume", title: "继续观看", items: [makeItem(id: "cached-r")]),
+                VeleHomeRow(id: "latest-lib-removed", title: "最新 · Removed", items: [makeItem(id: "cached-rem")]),
+                VeleHomeRow(id: "latest-lib-current", title: "最新 · Current", items: [makeItem(id: "cached-cur")]),
+            ], session: session)
+
+            let viewsGate = AsyncGate<[VeleItem]>()
+            let currentGate = AsyncGate<[VeleItem]>()
+            let removedDone = CountdownLatch(target: 1)
+            defer {
+                Task {
+                    await viewsGate.releaseIfNeeded(.success([currentLib]))
+                    await currentGate.releaseIfNeeded(.failure(syntheticError))
+                }
+            }
+
+            let stub = StubHomeDataSource(
+                views: { try await viewsGate.wait() },
+                resume: { _ in [self.makeItem(id: "fresh-r")] },
+                nextUp: { _ in [self.makeItem(id: "fresh-n", type: "Episode")] },
+                latest: { parentId, _ in
+                    if parentId == "lib-removed" {
+                        defer { Task { await removedDone.countDown() } }
+                        return [self.makeItem(id: "fresh-removed")]
+                    }
+                    return try await currentGate.wait()
+                }
+            )
+
+            let controller = VeleHomeController(cache: cache)
+            let collector = SnapshotCollector(stream: controller.snapshots())
+            defer { collector.stop() }
+
+            controller.activate(session: session, source: stub)
+            try await viewsGate.waitUntilWaiting()
+            try await currentGate.waitUntilWaiting()
+            try await removedDone.wait()
+            _ = try await collector.waitForFirst { snap in
+                snap.rows.first(where: { $0.id == "latest-lib-removed" })?.items.map(\.id) == ["fresh-removed"]
+            }
+
+            // Now views removes lib-removed and leaves only lib-current; lib-current fails.
+            await viewsGate.release(.success([currentLib]))
+            await currentGate.release(.failure(syntheticError))
+            await controller.waitForCurrentRefresh()
+
+            let finalSnap = controller.currentSnapshot()
+            XCTAssertFalse(finalSnap.isLoading)
+            XCTAssertNil(finalSnap.errorMessage)
+            XCTAssertEqual(finalSnap.refreshFailures, ["latest-0"])
+            XCTAssertEqual(finalSnap.rows.map(\.id), ["resume", "nextup", "latest-lib-current"])
+            XCTAssertEqual(
+                finalSnap.rows.first(where: { $0.id == "latest-lib-current" })?.items.map(\.id),
+                ["cached-cur"]
+            )
+        }
+
+        // 2. Fault B: cached library is removed while its call is still open (cancelled) -> empty failure list.
+        do {
+            let (cache, root) = makeTempCache()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let removedLib = makeLibrary(id: "lib-removed", name: "Removed", collectionType: "movies")
+            let currentLib = makeLibrary(id: "lib-current", name: "Current", collectionType: "movies")
+            cache.saveLibraries([removedLib, currentLib], session: session)
+            cache.saveHome([
+                VeleHomeRow(id: "latest-lib-removed", title: "最新 · Removed", items: [makeItem(id: "cached-rem")]),
+                VeleHomeRow(id: "latest-lib-current", title: "最新 · Current", items: [makeItem(id: "cached-cur")]),
+            ], session: session)
+
+            let viewsGate = AsyncGate<[VeleItem]>()
+            let removedGate = AsyncGate<[VeleItem]>()
+            let currentGate = AsyncGate<[VeleItem]>()
+            defer {
+                Task {
+                    await viewsGate.releaseIfNeeded(.success([currentLib]))
+                    await removedGate.releaseIfNeeded(.failure(CancellationError()))
+                    await currentGate.releaseIfNeeded(.success([]))
+                }
+            }
+
+            let stub = StubHomeDataSource(
+                views: { try await viewsGate.wait() },
+                resume: { _ in [self.makeItem(id: "fresh-r")] },
+                nextUp: { _ in [self.makeItem(id: "fresh-n", type: "Episode")] },
+                latest: { parentId, _ in
+                    if parentId == "lib-removed" {
+                        return try await removedGate.wait()
+                    }
+                    return try await currentGate.wait()
+                }
+            )
+
+            let controller = VeleHomeController(cache: cache)
+            controller.activate(session: session, source: stub)
+            try await viewsGate.waitUntilWaiting()
+            try await removedGate.waitUntilWaiting()
+            try await currentGate.waitUntilWaiting()
+
+            // Views removes lib-removed while its call is still open.
+            await viewsGate.release(.success([currentLib]))
+            await removedGate.release(.failure(CancellationError()))
+            await currentGate.release(.success([makeItem(id: "fresh-cur")]))
+            await controller.waitForCurrentRefresh()
+
+            let finalSnap = controller.currentSnapshot()
+            XCTAssertFalse(finalSnap.isLoading)
+            XCTAssertEqual(finalSnap.refreshFailures, [])
+            XCTAssertEqual(finalSnap.rows.map(\.id), ["resume", "nextup", "latest-lib-current"])
+        }
+
+        // 3. Failure in refresh 1 clears on refresh 2; late failure from refresh 1 does not enter refresh 2.
+        do {
+            let (cache, root) = makeTempCache()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let lib0 = makeLibrary(id: "lib-0", name: "Library 0", collectionType: "movies")
+            let controller = VeleHomeController(cache: cache)
+
+            // Refresh 1 completes with a failure.
+            let failingStub = StubHomeDataSource(
+                views: { [lib0] },
+                resume: { _ in throw syntheticError },
+                nextUp: { _ in [] },
+                latest: { _, _ in [self.makeItem(id: "l0")] }
+            )
+            _ = controller.activate(session: session, source: failingStub)
+            await controller.waitForCurrentRefresh()
+            XCTAssertEqual(controller.currentSnapshot().refreshFailures, ["resume"])
+
+            // Refresh 2 succeeds and clears the failure immediately on start and on completion.
+            let succeedingStub = StubHomeDataSource(
+                views: { [lib0] },
+                resume: { _ in [self.makeItem(id: "r2")] },
+                nextUp: { _ in [] },
+                latest: { _, _ in [self.makeItem(id: "l2")] }
+            )
+            let startSnap = controller.refresh(session: session, source: succeedingStub)
+            XCTAssertTrue(startSnap.isLoading)
+            XCTAssertEqual(startSnap.refreshFailures, [])
+            await controller.waitForCurrentRefresh()
+            XCTAssertEqual(controller.currentSnapshot().refreshFailures, [])
+
+            // Refresh 3 has an in-flight call superseded by Refresh 4; late failure from 3 does not enter 4.
+            let oldResumeGate = AsyncGate<[VeleItem]>()
+            let oldFinished = CountdownLatch(target: 1)
+            defer {
+                Task { await oldResumeGate.releaseIfNeeded(.failure(syntheticError)) }
+            }
+            let stalledStub = StubHomeDataSource(
+                views: { [lib0] },
+                resume: { _ in
+                    defer { Task { await oldFinished.countDown() } }
+                    return try await oldResumeGate.wait()
+                },
+                nextUp: { _ in [] },
+                latest: { _, _ in [self.makeItem(id: "l3")] }
+            )
+            _ = controller.refresh(session: session, source: stalledStub, force: true)
+            try await oldResumeGate.waitUntilWaiting()
+
+            let gen4Start = controller.refresh(session: session, source: succeedingStub, force: true)
+            XCTAssertEqual(gen4Start.refreshFailures, [])
+            await controller.waitForCurrentRefresh()
+            XCTAssertEqual(controller.currentSnapshot().refreshFailures, [])
+
+            await oldResumeGate.release(.failure(syntheticError))
+            try await oldFinished.wait()
+            XCTAssertEqual(controller.currentSnapshot().refreshFailures, [])
+
+            // Logout resets refreshFailures to empty.
+            _ = controller.refresh(session: session, source: failingStub, force: true)
+            await controller.waitForCurrentRefresh()
+            XCTAssertEqual(controller.currentSnapshot().refreshFailures, ["resume"])
+            let loggedOut = controller.logout(clearCache: true)
+            XCTAssertEqual(loggedOut.refreshFailures, [])
+        }
+    }
+
+    func testRefreshFailuresWithLoopbackVeleClient() async throws {
+        enum LatestMode: Sendable {
+            case both404
+            case primary404Legacy200
+            case damaged200
+        }
+
+        final class ModeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var mode: LatestMode = .both404
+
+            func set(_ newMode: LatestMode) {
+                lock.withLock { mode = newMode }
+            }
+
+            func get() -> LatestMode {
+                lock.withLock { mode }
+            }
+        }
+
+        let box = ModeBox()
+        let server = try LoopbackHTTPServer { method, target in
+            let parts = target.split(separator: "?", maxSplits: 1)
+            let path = String(parts[0])
+            let query = parts.count > 1 ? String(parts[1]) : ""
+
+            switch (method, path) {
+            case ("GET", "/Users/u1/Views"):
+                return .json(200, ["Items": [
+                    ["Id": "lib-cur", "Name": "Current", "Type": "CollectionFolder", "CollectionType": "movies"],
+                ]])
+            case ("GET", "/Users/u1/Items/Resume"):
+                return .json(200, ["Items": [["Id": "r1", "Name": "Item r1", "Type": "Movie"]]])
+            case ("GET", "/Shows/NextUp"):
+                return .json(200, ["Items": []])
+            case ("GET", "/Items/Latest"):
+                if query.contains("ParentId=lib-removed") {
+                    return .json(200, [["Id": "rem-1", "Name": "Item rem-1", "Type": "Movie"]])
+                }
+                switch box.get() {
+                case .both404, .primary404Legacy200:
+                    return .text(404, "not found")
+                case .damaged200:
+                    return .text(200, "{damaged")
+                }
+            case ("GET", "/Users/u1/Items/Latest"):
+                switch box.get() {
+                case .both404:
+                    return .text(404, "not found")
+                case .primary404Legacy200:
+                    return .json(200, [["Id": "cur-1", "Name": "Item cur-1", "Type": "Movie"]])
+                case .damaged200:
+                    return .text(200, "{damaged")
+                }
+            default:
+                return .text(404, "missing")
+            }
+        }
+        defer { server.stop() }
+
+        let session = makeSession(serverId: "srv-loop", userId: "u1", serverURL: server.baseURL.absoluteString)
+        let removedLib = makeLibrary(id: "lib-removed", name: "Removed", collectionType: "movies")
+        let currentLib = makeLibrary(id: "lib-cur", name: "Current", collectionType: "movies")
+
+        // 1. Current library gets 404 on both addresses -> fails as ["latest-0"].
+        do {
+            let (cache, root) = makeTempCache()
+            defer { try? FileManager.default.removeItem(at: root) }
+            cache.saveLibraries([removedLib, currentLib], session: session)
+            cache.saveHome([
+                VeleHomeRow(id: "latest-lib-cur", title: "最新 · Current", items: [makeItem(id: "cached-cur")]),
+            ], session: session)
+
+            box.set(.both404)
+            let diag = VeleDiagnostics()
+            let client = VeleClient(baseURL: server.baseURL, session: session, deviceId: "dev-1", diagnostics: diag)
+            let controller = VeleHomeController(cache: cache)
+            _ = controller.activate(session: session, source: client)
+            await controller.waitForCurrentRefresh()
+
+            let snap = controller.currentSnapshot()
+            XCTAssertEqual(snap.refreshFailures, ["latest-0"])
+            XCTAssertEqual(
+                snap.rows.first(where: { $0.id == "latest-lib-cur" })?.items.map(\.id),
+                ["cached-cur"]
+            )
+        }
+
+        // 2. 404 on /Items/Latest and 200 on legacy /Users/{id}/Items/Latest -> succeeds ([]).
+        do {
+            let (cache, root) = makeTempCache()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            box.set(.primary404Legacy200)
+            let diag = VeleDiagnostics()
+            let client = VeleClient(baseURL: server.baseURL, session: session, deviceId: "dev-1", diagnostics: diag)
+            let controller = VeleHomeController(cache: cache)
+            _ = controller.activate(session: session, source: client)
+            await controller.waitForCurrentRefresh()
+
+            let snap = controller.currentSnapshot()
+            XCTAssertEqual(snap.refreshFailures, [])
+            XCTAssertEqual(
+                snap.rows.first(where: { $0.id == "latest-lib-cur" })?.items.map(\.id),
+                ["cur-1"]
+            )
+        }
+
+        // 3. 200 with a damaged JSON body -> fails as ["latest-0"] and records -1 in diagnostics.
+        do {
+            let (cache, root) = makeTempCache()
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            box.set(.damaged200)
+            let diag = VeleDiagnostics()
+            let client = VeleClient(baseURL: server.baseURL, session: session, deviceId: "dev-1", diagnostics: diag)
+            let controller = VeleHomeController(cache: cache)
+            _ = controller.activate(session: session, source: client)
+            await controller.waitForCurrentRefresh()
+
+            let snap = controller.currentSnapshot()
+            XCTAssertEqual(snap.refreshFailures, ["latest-0"])
+            let latestRecords = diag.snapshot().endpoints.filter { $0.name == "latest" }
+            XCTAssertEqual(latestRecords.map(\.status), [-1])
+        }
+    }
 }
 
 // MARK: - Deterministic Async Test Helpers

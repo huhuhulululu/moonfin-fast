@@ -1,0 +1,10 @@
+VERDICT: APPROVE
+NONCE: 7b67af0941cce03829234027
+SHA: 670e8a557765dffb313ff8a0c519ef9ef5a9f824
+Task text and original goal match; no added, omitted, or changed requirement.
+HomeLoader records final outcomes for views, resume, nextup, and current eligible latest libraries, names failures views/resume/nextup/latest-N, ignores removed libraries, and clears the list on a new refresh, session change, or logout.
+Self-test judges refresh from that list, maps latest row ids to the same eligible positions, and keeps the cancelled-removed-library -1 comment.
+Client records 2xx only after a successful body read; damaged 2xx and login bodies missing required fields record -1; empty 2xx stays success; confirmedWrite follows the same rule.
+ImageCache and the row check share the non-empty tag test; untagged, empty, or blank failed loads count as placeholder.
+docs/acceptance.md and accept.sh cover the names, final-result judgement, -1, and the two image counters.
+Verify on this Linux host: swift build, HomeLoader tests, Diagnostics tests, and python3 -B Tests/test_scripts.py passed. swift test --filter VeleTests.SelfTestDiagnostics ran no cases because VeleTests is macOS-only here.

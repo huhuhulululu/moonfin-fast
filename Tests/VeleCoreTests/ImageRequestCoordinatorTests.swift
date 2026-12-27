@@ -282,6 +282,19 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         }
     }
 
+    private final class WaiterSequenceRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sequence: [Int] = []
+
+        var snapshot: [Int] {
+            lock.withLock { sequence }
+        }
+
+        func record(count: Int) {
+            lock.withLock { sequence.append(count) }
+        }
+    }
+
     private final class WaiterObserver: @unchecked Sendable {
         private final class Waiter {
             let key: ImageRequestKey
@@ -1346,6 +1359,91 @@ final class ImageRequestCoordinatorTests: XCTestCase {
         XCTAssertEqual(secondSuccess, "healthy-4")
         XCTAssertEqual(calls.value, 4)
         XCTAssertEqual(coordinator.negativeEntryCount, 0)
+    }
+
+    func testOnWaitersChanged_reportsUnitStepsEndingAtZeroDuringConcurrentRegisterAndCancel() async throws {
+        let start = ContinuousClock.now
+        let clock = TestClock()
+        let recorder = WaiterSequenceRecorder()
+        let observer = WaiterObserver()
+        let loaderStarted = AsyncGate<Void>()
+        let loadGate = CancellableGate<String>()
+        let consumerCount = 24
+
+        let coordinator = ImageRequestCoordinator<String>(
+            negativeTTL: 15,
+            maxNegativeEntries: 16,
+            clock: { clock.now() },
+            onWaitersChanged: { key, count in
+                recorder.record(count: count)
+                observer.record(key: key, count: count)
+            },
+            loader: { _ in
+                loaderStarted.open(with: ())
+                return try await loadGate.wait()
+            }
+        )
+
+        let key = ImageRequestKey(
+            url: makeURL("/Items/coalesce-order/Images/Primary?api_key=sess-1&tag=unit-step"),
+            maxPixel: 320
+        )
+
+        let tasks = (0..<consumerCount).map { _ in
+            Task { try await coordinator.load(for: key) }
+        }
+        defer {
+            for task in tasks {
+                task.cancel()
+            }
+            loadGate.open(with: "unused")
+        }
+
+        guard try await requireGate(
+            loaderStarted,
+            waitingFor: "shared loader to start while consumers register"
+        ) != nil else { return }
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: consumerCount,
+            waitingFor: "all concurrent consumers to register"
+        ) else { return }
+
+        for task in tasks {
+            task.cancel()
+        }
+        for task in tasks {
+            do {
+                _ = try await task.value
+                XCTFail("Expected consumer cancellation")
+            } catch is CancellationError {}
+        }
+
+        guard try await requireWaiterCount(
+            observer,
+            for: key,
+            count: 0,
+            waitingFor: "waiter count to return to zero after cancellations"
+        ) else { return }
+
+        let sequence = recorder.snapshot
+        XCTAssertFalse(sequence.isEmpty)
+        for index in 1..<sequence.count {
+            XCTAssertEqual(
+                abs(sequence[index] - sequence[index - 1]),
+                1,
+                "waiter count step \(index): \(sequence[index - 1]) -> \(sequence[index])"
+            )
+        }
+        XCTAssertEqual(sequence.last, 0)
+        XCTAssertEqual(coordinator.waiterCount(for: key), 0)
+        XCTAssertEqual(coordinator.inFlightCount, 0)
+
+        let elapsed = start.duration(to: ContinuousClock.now)
+        let elapsedSeconds = Double(elapsed.components.seconds)
+            + Double(elapsed.components.attoseconds) / 1e18
+        XCTAssertLessThan(elapsedSeconds, 5.0)
     }
 
     func testBoundedWaitHelpersFailOnTimeoutAndExitPromptlyOnCancellation() async throws {

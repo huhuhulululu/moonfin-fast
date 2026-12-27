@@ -140,6 +140,9 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
         )
     }
 
+    /// - Parameter onWaitersChanged: Invoked while `lock` is held whenever a key's active waiter count changes
+    ///   (after a waiter registers, cancels, or its shared load finishes). The count is the post-change value for that key.
+    ///   Implementations must not call back into this coordinator or block; doing so can deadlock or stall peers.
     internal init(
         negativeTTL: TimeInterval = 15,
         maxNegativeEntries: Int = 256,
@@ -193,6 +196,10 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
         }
     }
 
+    private func notifyWaitersChangedLocked(for key: ImageRequestKey, count: Int) {
+        onWaitersChanged?(key, count)
+    }
+
     private func registerWaiter(
         id waiterID: UInt64,
         waiter: WaiterState,
@@ -200,7 +207,6 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
         continuation: CheckedContinuation<Value, Error>
     ) {
         var immediateError: Error?
-        var observedCount: Int?
 
         lock.withLock {
             switch waiter.phase {
@@ -227,7 +233,7 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
             if let existing = inFlight[key] {
                 waiter.phase = .registered(loadID: existing.id, continuation: continuation)
                 existing.waiters[waiterID] = waiter
-                observedCount = existing.waiters.count
+                notifyWaitersChangedLocked(for: key, count: existing.waiters.count)
                 return
             }
 
@@ -237,7 +243,7 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
             waiter.phase = .registered(loadID: loadID, continuation: continuation)
             entry.waiters[waiterID] = waiter
             inFlight[key] = entry
-            observedCount = 1
+            notifyWaitersChangedLocked(for: key, count: 1)
 
             let loader = self.loader
             entry.task = Task { [weak self] in
@@ -253,15 +259,11 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
         if let immediateError {
             continuation.resume(throwing: immediateError)
         }
-        if let observedCount {
-            onWaitersChanged?(key, observedCount)
-        }
     }
 
     private func cancelWaiter(id waiterID: UInt64, waiter: WaiterState, for key: ImageRequestKey) {
         var continuationToCancel: CheckedContinuation<Value, Error>?
         var taskToCancel: Task<Void, Never>?
-        var observedCount: Int?
 
         lock.withLock {
             switch waiter.phase {
@@ -275,32 +277,28 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
                 continuationToCancel = continuation
                 if let entry = inFlight[key], entry.id == loadID {
                     entry.waiters.removeValue(forKey: waiterID)
-                    observedCount = entry.waiters.count
                     if entry.waiters.isEmpty {
                         inFlight.removeValue(forKey: key)
                         taskToCancel = entry.task
                     }
+                    notifyWaitersChangedLocked(for: key, count: entry.waiters.count)
                 }
             }
         }
 
         continuationToCancel?.resume(throwing: CancellationError())
         taskToCancel?.cancel()
-        if let observedCount {
-            onWaitersChanged?(key, observedCount)
-        }
     }
 
     private func completeLoad(loadID: UInt64, for key: ImageRequestKey, result: Result<Value, Error>) {
         var continuations: [CheckedContinuation<Value, Error>] = []
-        var didComplete = false
 
         lock.withLock {
             guard let entry = inFlight[key], entry.id == loadID else {
                 return
             }
             inFlight.removeValue(forKey: key)
-            didComplete = true
+            notifyWaitersChangedLocked(for: key, count: 0)
 
             for waiter in entry.waiters.values {
                 if case .registered(_, let continuation) = waiter.phase {
@@ -322,9 +320,6 @@ public final class ImageRequestCoordinator<Value: Sendable>: @unchecked Sendable
 
         for continuation in continuations {
             continuation.resume(with: result)
-        }
-        if didComplete {
-            onWaitersChanged?(key, 0)
         }
     }
 

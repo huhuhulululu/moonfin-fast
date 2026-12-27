@@ -1,0 +1,9 @@
+VERDICT: APPROVE
+NONCE: 06ec12d41cb5d1f2992380ea
+SHA: 451e0b6b1a10f75621c18cced105b62ec85790cc
+Task text matches the original goal; no added, omitted, or changed requirement.
+The receipt commit adds only Sources/VeleCore/PlayedAction.swift and Tests/VeleCoreTests/PlayedActionTests.swift.
+setPlayed picks POST or DELETE from the wanted state, calls /Users/{user id}/PlayedItems/{item id} with no query or body, and returns only a JSON boolean Played confirmed by the server.
+JSON 1, 0, and text are rejected with CFBoolean type checks; mismatch throws PlayedActionError naming both states; unconfirmed answers throw VeleError.decoding; non-2xx and transport errors pass through; invalid ids throw VeleError.badURL before any request.
+Helpers stay private to PlayedAction.swift. Tests cover both states, repeat calls, points 3-5, and an in-process 127.0.0.1 server.
+nice -n 15 swift build --target VeleCore passed. nice -n 15 swift test --filter VeleCoreTests.PlayedAction passed: 10 tests, 0 failures.

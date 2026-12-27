@@ -12,8 +12,9 @@ public struct VeleServerScope: Hashable, Codable, Sendable, Equatable {
     }
 
     public init(session: VeleSession) {
+        let address = VeleServerCatalog.addressForStorage(session.serverURL)
         self.init(
-            normalizedOrigin: HomeSearchSessionKey.normalizeOrigin(session.serverURL),
+            normalizedOrigin: HomeSearchSessionKey.normalizeOrigin(address),
             serverId: session.serverId,
             userId: session.userId
         )
@@ -45,11 +46,11 @@ private extension VeleServerScope {
 /// The catalog does not isolate cookies or requests between servers.
 ///
 /// `VeleCache` keys its files on the exact `serverURL` string, while a scope compares normalized
-/// origins. The catalog therefore pins one `serverURL` per scope: the first one configured. Read and
-/// write the cache with the session returned by `activeSession` or `session(for:)`, so every
-/// spelling of the same origin shares one set of files.
+/// origins. The catalog pins the first spelling per scope after removing user info and query.
+/// The caller uses the session returned by the catalog for requests and for the cache, never the
+/// one it passed in.
 public final class VeleServerCatalog: @unchecked Sendable {
-    private struct Active {
+    private struct Entry {
         let scope: VeleServerScope
         let session: VeleSession
     }
@@ -58,6 +59,7 @@ public final class VeleServerCatalog: @unchecked Sendable {
     // in this process and read the suite on each access, including reads from defaults observers.
     private static let lock = NSRecursiveLock()
     private static let importedLegacySessionKey = "vele.serverCatalog.importedLegacySession"
+    private static let sessionEntryPrefix = "\(veleServerCatalogSessionsKey)."
     private let defaults: UserDefaults
 
     public let cache: VeleCache
@@ -71,11 +73,7 @@ public final class VeleServerCatalog: @unchecked Sendable {
     }
 
     public var configuredScopes: [VeleServerScope] {
-        Self.lock.withLock {
-            storedScopes.sorted {
-                ($0.normalizedOrigin, $0.serverId, $0.userId) < ($1.normalizedOrigin, $1.serverId, $1.userId)
-            }
-        }
+        Self.lock.withLock { scopesFromSessionEntries() }
     }
 
     public init(defaults: UserDefaults, cache: VeleCache) {
@@ -91,7 +89,7 @@ public final class VeleServerCatalog: @unchecked Sendable {
     /// active session is updated as well; without a token it stops being active.
     public func configure(_ session: VeleSession) {
         Self.lock.withLock {
-            let scope = configureLocked(session)
+            let scope = configureLocked(session).scope
             if session.token.isEmpty && storedActiveScope == scope {
                 storedActiveScope = nil
             }
@@ -107,14 +105,21 @@ public final class VeleServerCatalog: @unchecked Sendable {
     /// no token because it was logged out.
     @discardableResult
     public func activate(_ scope: VeleServerScope) -> Bool {
-        Self.lock.withLock { activateLocked(scope) }
+        Self.lock.withLock {
+            let scopes = reconcileScopeIndexIfNeeded()
+            guard let session = storedSession(for: scope, repair: true) else { return false }
+            updateAliases(for: Entry(scope: scope, session: session), among: scopes)
+            guard !session.token.isEmpty else { return false }
+            storedActiveScope = scope
+            return true
+        }
     }
 
     /// Configures the session and makes its scope active. A session without a token leaves no
     /// active scope.
     public func activate(session: VeleSession) {
         Self.lock.withLock {
-            let scope = configureLocked(session)
+            let scope = configureLocked(session).scope
             storedActiveScope = session.token.isEmpty ? nil : scope
         }
     }
@@ -127,9 +132,9 @@ public final class VeleServerCatalog: @unchecked Sendable {
                   let data, let session = try? JSONDecoder().decode(VeleSession.self, from: data),
                   !session.token.isEmpty else { return }
 
-            let scope = configureLocked(session, replaceExisting: false)
-            if active == nil {
-                _ = activateLocked(scope)
+            let entry = configureLocked(session, replaceExisting: false)
+            if active == nil && !entry.session.token.isEmpty {
+                storedActiveScope = entry.scope
             }
             defaults.set(true, forKey: Self.importedLegacySessionKey)
         }
@@ -139,39 +144,126 @@ public final class VeleServerCatalog: @unchecked Sendable {
     /// configured, but needs a new login before it can be activated again.
     public func logout() {
         Self.lock.withLock {
+            let scopes = reconcileScopeIndexIfNeeded()
             guard let current = active else { return }
-            let scope = current.scope
             var session = current.session
             session.token = ""
-            store(session, forKey: scope.sessionKey)
+            store(session, forKey: current.scope.sessionKey)
             storedActiveScope = nil
 
             // The unhashed legacy home file has only server and user IDs. It cannot be assigned
             // to an origin and is never read. Logging out any scope with those IDs may delete it.
             cache.clear(session: session)
-            for url in equivalentURLs(for: scope) {
-                session.serverURL = url
-                guard VeleServerScope(session: session) == scope else { continue }
-                cache.clear(session: session)
-            }
-            // Other accounts on this origin may still need these spellings for their own logout.
-            if !storedScopes.contains(where: { $0 != scope && $0.normalizedOrigin == scope.normalizedOrigin }) {
-                defaults.removeObject(forKey: scope.equivalentURLsKey)
-            }
+            updateAliases(for: current, among: scopes, loggingOut: true)
         }
     }
 
-    // Only the index of scopes is shared. Tokens live exclusively in individual session entries.
-    private var storedScopes: [VeleServerScope] {
-        decode([VeleServerScope].self, forKey: veleServerCatalogSessionsKey) ?? []
+    // MARK: - Address hygiene
+
+    // Work on the original text even for malformed addresses. Rebuilding with URLComponents
+    // can percent-encode the path or fragment and change the cache filename.
+    static func addressForStorage(_ raw: String) -> String {
+        guard raw.unicodeScalars.contains("?") || raw.unicodeScalars.contains("@") else { return raw }
+        var address = raw
+        let beforeFragment = raw.unicodeScalars.prefix { $0 != "#" }
+        if let query = beforeFragment.firstIndex(of: "?") {
+            address.unicodeScalars.removeSubrange(query..<beforeFragment.endIndex)
+        }
+
+        let base = address.unicodeScalars.prefix { $0 != "#" }
+        guard let slash = base.firstIndex(of: "/"),
+              base[slash...].starts(with: "//".unicodeScalars),
+              base[..<slash].last == ":" || base[..<slash].allSatisfy({ $0.properties.isWhitespace })
+        else { return address }
+
+        let authority = base[slash...].dropFirst(2).prefix { $0 != "/" }
+        if let at = authority.lastIndex(of: "@") {
+            address.unicodeScalars.removeSubrange(authority.startIndex...at)
+        }
+        return address
     }
 
-    private func storedSession(for scope: VeleServerScope) -> VeleSession? {
-        decode(VeleSession.self, forKey: scope.sessionKey)
+    private func cleanSession(_ raw: VeleSession) -> VeleSession {
+        var session = raw
+        session.serverURL = Self.addressForStorage(raw.serverURL)
+        if !session.serverURL.utf8.elementsEqual(raw.serverURL.utf8) {
+            cache.clear(session: raw)
+        }
+        return session
     }
 
-    private func equivalentURLs(for scope: VeleServerScope) -> [String] {
-        decode([String].self, forKey: scope.equivalentURLsKey) ?? []
+    // MARK: - Scope discovery
+
+    private func scopesFromSessionEntries() -> [VeleServerScope] {
+        let decoder = JSONDecoder()
+        return defaults.dictionaryRepresentation().compactMap { key, value -> VeleServerScope? in
+            guard key.hasPrefix(Self.sessionEntryPrefix), let data = value as? Data,
+                  let session = try? decoder.decode(VeleSession.self, from: data) else { return nil }
+            let scope = VeleServerScope(session: session)
+            return scope.sessionKey == key ? scope : nil
+        }.sorted {
+            ($0.normalizedOrigin, $0.serverId, $0.userId) < ($1.normalizedOrigin, $1.serverId, $1.userId)
+        }
+    }
+
+    private func reconcileScopeIndexIfNeeded() -> [VeleServerScope] {
+        let scopes = scopesFromSessionEntries()
+        if scopes.isEmpty && defaults.object(forKey: veleServerCatalogSessionsKey) == nil { return scopes }
+        if decode([VeleServerScope].self, forKey: veleServerCatalogSessionsKey) != scopes {
+            store(scopes, forKey: veleServerCatalogSessionsKey)
+        }
+        return scopes
+    }
+
+    private func storedSession(for scope: VeleServerScope, repair: Bool = false) -> VeleSession? {
+        guard let raw = decode(VeleSession.self, forKey: scope.sessionKey),
+              VeleServerScope(session: raw) == scope else { return nil }
+        let session = cleanSession(raw)
+        if repair && !raw.serverURL.utf8.elementsEqual(session.serverURL.utf8) {
+            store(session, forKey: scope.sessionKey)
+        }
+        return session
+    }
+
+    // Aliases are shared by all accounts at this origin, but each has its own cache files.
+    private func updateAliases(
+        for entry: Entry, among scopes: [VeleServerScope], adding alias: String? = nil, loggingOut: Bool = false
+    ) {
+        let key = entry.scope.equivalentURLsKey
+        let stored = decode([String].self, forKey: key) ?? []
+        var urls = stored
+        if let alias { urls.append(alias) }
+        guard !urls.isEmpty else { return }
+
+        let origin = entry.scope.normalizedOrigin
+        let peers = scopes.filter { $0.normalizedOrigin == origin }
+        var seen = Set<Data>()
+        var cleaned: [String] = []
+        for raw in urls {
+            let address = Self.addressForStorage(raw)
+            guard HomeSearchSessionKey.normalizeOrigin(address) == origin else { continue }
+            if !raw.utf8.elementsEqual(address.utf8) {
+                var spelling = entry.session
+                spelling.serverURL = raw
+                for peer in peers {
+                    spelling.serverId = peer.serverId
+                    spelling.userId = peer.userId
+                    cache.clear(session: spelling)
+                }
+            }
+            guard seen.insert(Data(address.utf8)).inserted else { continue }
+            cleaned.append(address)
+            if loggingOut {
+                var spelling = entry.session
+                spelling.serverURL = address
+                cache.clear(session: spelling)
+            }
+        }
+        if loggingOut && peers.count == 1 {
+            defaults.removeObject(forKey: key)
+        } else if !cleaned.elementsEqual(stored, by: { $0.utf8.elementsEqual($1.utf8) }) {
+            store(cleaned, forKey: key)
+        }
     }
 
     private var storedActiveScope: VeleServerScope? {
@@ -185,45 +277,26 @@ public final class VeleServerCatalog: @unchecked Sendable {
         }
     }
 
-    private var active: Active? {
+    private var active: Entry? {
         guard let scope = storedActiveScope, let session = storedSession(for: scope),
               !session.token.isEmpty else { return nil }
-        return Active(scope: scope, session: session)
+        return Entry(scope: scope, session: session)
     }
 
-    private func configureLocked(_ session: VeleSession, replaceExisting: Bool = true) -> VeleServerScope {
-        let scope = VeleServerScope(session: session)
-        guard let existing = storedSession(for: scope) else {
-            store(session, forKey: scope.sessionKey)
-            var scopes = storedScopes
-            if !scopes.contains(scope) {
-                scopes.append(scope)
-                store(scopes, forKey: veleServerCatalogSessionsKey)
-            }
-            return scope
-        }
-
-        // Cache filenames depend on the exact bytes, including canonically equivalent spellings.
-        let spelling = session.serverURL.utf8
-        if !existing.serverURL.utf8.elementsEqual(spelling) {
-            var aliases = equivalentURLs(for: scope)
-            if !aliases.contains(where: { $0.utf8.elementsEqual(spelling) }) {
-                aliases.append(session.serverURL)
-                store(aliases, forKey: scope.equivalentURLsKey)
-            }
-        }
-        if replaceExisting {
-            var stored = session
+    private func configureLocked(_ session: VeleSession, replaceExisting: Bool = true) -> Entry {
+        let incoming = cleanSession(session)
+        let scope = VeleServerScope(session: incoming)
+        var stored = incoming
+        if let existing = storedSession(for: scope) {
+            if !replaceExisting { stored = existing }
             stored.serverURL = existing.serverURL
-            store(stored, forKey: scope.sessionKey)
         }
-        return scope
-    }
-
-    private func activateLocked(_ scope: VeleServerScope) -> Bool {
-        guard let session = storedSession(for: scope), !session.token.isEmpty else { return false }
-        storedActiveScope = scope
-        return true
+        store(stored, forKey: scope.sessionKey)
+        let entry = Entry(scope: scope, session: stored)
+        let alias = stored.serverURL.utf8.elementsEqual(incoming.serverURL.utf8) ? nil : incoming.serverURL
+        let scopes = reconcileScopeIndexIfNeeded()
+        updateAliases(for: entry, among: scopes, adding: alias)
+        return entry
     }
 
     private func decode<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {

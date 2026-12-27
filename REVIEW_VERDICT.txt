@@ -1,0 +1,7 @@
+VERDICT: APPROVE
+NONCE: 734f65f8eb81a6560733ba71
+SHA: 156a993b0ce9e9f19f3950588690a35235fd9ba6
+Task text matches the original goal.
+Linux Verify passed: swift build; VeleCoreTests.Diagnostics (9 tests); VeleCoreTests.SideBySideDefaults (7 tests); python3 -B Tests/test_scripts.py (10 tests).
+swift test --filter VeleTests.SelfTestDiagnostics executed 0 tests on this Linux host because VeleTests is macOS-only; the six image and poster tests were reviewed in source and cover the ordered outcomes.
+Notes: seeding is one-time with a marker and never overwrites present values or copies for org.vele.app; Client records redacted endpoint names, duration, and status with a 500-entry cap; ImageCache records memory/disk/network/failed, skips cancelled calls, and records each shared-load caller; tagged poster misses count as failed images; docs/acceptance.md describes the counters, poster-check inclusion, and seeding time. PR 11 tests remain. The revision is larger than the size estimate. ImageCache keeps an unused http stored property.

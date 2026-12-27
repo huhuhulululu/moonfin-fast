@@ -1,0 +1,12 @@
+VERDICT: APPROVE
+NONCE: 91e0e03bdb60c4c0a75315eb
+SHA: 3c69adfc90bd8591213ed39d05dd1d5e3b4cc15c
+NOTE: Task text and the original goal match; no added, omitted, or changed requirement.
+NOTE: The commit is based on 8cceb7e3896458a18fd23652a22572add7cc43e0 and touches only the eight allowed files. LoginView matches closed PR 44. HomeLoader, AppState, HomeToolbar, HomeCommands, HomeKeyEventHandler, and MediaCard are unchanged.
+NOTE: Every library stays enabled. The mark returns to Home only when the marked library is gone or the session changes. A library without a row, while other rows exist, gets a placeholder section in library order with loading or empty text; with no rows the existing full page is used. Arrow keys mark and scroll while focus stays in the sidebar. Return or Space on Home or a library moves focus into the content. Tab and Shift-Tab walk cards, Return or Space opens the focused card, Shift-Tab from the first card returns to the sidebar, and the focused card draws a focus ring. Placeholder and full-page accessibility labels include the library name and the shown text.
+NOTE: Hosted CI for this SHA succeeded. macos-build completed the release build and VeleTests, including HomeSidebarTests, HomeWindowSearchTests, and HomeKeyEventHandlerTests. core-tests completed HomeSidebarModelTests. This Linux review VM has no Swift toolchain, so those Verify commands were confirmed from that CI run.
+NOTE: Unshown-window tests check that first responder leaves and returns to the sidebar and that HomeSearchCoordinator records the content target. The commit message names that gap.
+NOTE: A mouse click still calls choose rather than activate, so it does not move focus into the content. No window test covers a click.
+NOTE: Home contentFocusTarget uses the first row that has cards when the first row is empty. HomeLoader does not publish empty rows.
+NOTE: Tab from a placeholder section is implemented in focusOrder and nextFocusTarget. Window tests cover Tab between cards.
+NOTE: The diff against base is about 1712 inserted lines because it includes closed PR 44 plus this correction. The stated size is approximate.

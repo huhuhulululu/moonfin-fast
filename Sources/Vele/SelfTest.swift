@@ -102,6 +102,7 @@ struct SelfTestReport: Codable {
     struct HomeInfo: Codable {
         let libraries: Int
         let rows: [RowInfo]
+        let refreshFailures: [String]
     }
 
     let version: Int
@@ -158,6 +159,60 @@ enum SelfTestRunner {
         }
     }
 
+    enum RefreshState: Equatable, Sendable {
+        case running
+        case succeeded
+        case failed
+    }
+
+    static func refreshState(
+        refreshMs: Int,
+        isLoading: Bool,
+        homeError: String?
+    ) -> RefreshState {
+        if isLoading {
+            return .running
+        }
+        if homeError != nil {
+            return .failed
+        }
+        if refreshMs >= 0 {
+            return .succeeded
+        }
+        return .running
+    }
+
+    private static func isHTTP2xx(_ status: Int) -> Bool {
+        (200..<300).contains(status)
+    }
+
+    static func homeRefreshFailures(
+        endpoints: [VeleDiagnostics.EndpointRecord],
+        eligibleLibraryCount: Int
+    ) -> [String] {
+        var failures: [String] = []
+        for name in ["views", "resume", "nextup"] {
+            guard let last = endpoints.last(where: { $0.name == name }),
+                  isHTTP2xx(last.status) else {
+                failures.append(name)
+                continue
+            }
+        }
+
+        let latestRecords = endpoints.filter { $0.name == "latest" }
+        let hasLatestFailureStatus = latestRecords.contains { record in
+            !isHTTP2xx(record.status) && record.status != 404
+        }
+        let latestSuccessCount = latestRecords.reduce(0) { count, record in
+            count + (isHTTP2xx(record.status) ? 1 : 0)
+        }
+        if hasLatestFailureStatus || latestSuccessCount < max(0, eligibleLibraryCount) {
+            failures.append("latest")
+        }
+
+        return failures
+    }
+
     @MainActor
     static func run(config: SelfTestConfig, state: AppState, launchedAt: Date) async {
         guard !started else { return }
@@ -167,35 +222,44 @@ enum SelfTestRunner {
         NSApp.activate(ignoringOtherApps: true)
 
         // Wait until home refresh has finished (or failed / timed out).
-        var refreshFailed = false
-        while Date() < deadline {
-            if state.refreshMs >= 0 && !state.isLoading {
-                break
-            }
-            if state.errorText != nil && !state.isLoading {
-                refreshFailed = true
-                break
-            }
+        var status = refreshState(
+            refreshMs: state.refreshMs,
+            isLoading: state.isLoading,
+            homeError: state.homeError
+        )
+        while status == .running && Date() < deadline {
             try? await Task.sleep(nanoseconds: 50_000_000)
+            status = refreshState(
+                refreshMs: state.refreshMs,
+                isLoading: state.isLoading,
+                homeError: state.homeError
+            )
         }
 
-        if refreshFailed {
+        if status == .running {
+            SelfTestExitGate.shared.finish(
+                code: 1,
+                message: "selftest: timed out waiting for home refresh"
+            )
+        }
+
+        let initialDiagnostics = VeleDiagnostics.shared.snapshot()
+        let initialFailures = homeRefreshFailures(
+            endpoints: initialDiagnostics.endpoints,
+            eligibleLibraryCount: VeleHomeLoader.eligibleLibraries(state.libraries).count
+        )
+        if status == .failed || !initialFailures.isEmpty {
             let report = buildReport(
                 state: state,
                 binarySha256: config.binarySha256,
                 launchedAt: launchedAt,
                 window: activeWindow(),
-                rows: []
+                rows: [],
+                diagnostics: initialDiagnostics,
+                refreshState: status
             )
             try? writeReport(report, to: config.outputPath)
             SelfTestExitGate.shared.finish(code: 1, message: "selftest: home refresh failed")
-        }
-
-        if state.refreshMs < 0 || state.isLoading {
-            SelfTestExitGate.shared.finish(
-                code: 1,
-                message: "selftest: timed out waiting for home refresh"
-            )
         }
 
         // Wait briefly for the window to appear if home refresh finished very fast.
@@ -217,12 +281,19 @@ enum SelfTestRunner {
         }
 
         let window = activeWindow()
+        let finalStatus = refreshState(
+            refreshMs: state.refreshMs,
+            isLoading: state.isLoading,
+            homeError: state.homeError
+        )
         let report = buildReport(
             state: state,
             binarySha256: config.binarySha256,
             launchedAt: launchedAt,
             window: window,
-            rows: rowReports
+            rows: rowReports,
+            diagnostics: VeleDiagnostics.shared.snapshot(),
+            refreshState: finalStatus
         )
 
         var snapshotError: String?
@@ -241,6 +312,10 @@ enum SelfTestRunner {
                 code: 1,
                 message: "selftest: failed to write report: \(error.localizedDescription)"
             )
+        }
+
+        if finalStatus == .failed || !report.home.refreshFailures.isEmpty {
+            SelfTestExitGate.shared.finish(code: 1, message: "selftest: home refresh failed")
         }
 
         if !report.window.visible {
@@ -273,19 +348,62 @@ enum SelfTestRunner {
             && VeleDiagnostics.intersectsScreen(window.frame, screens: NSScreen.screens.map(\.frame))
     }
 
+    static func makeReport(
+        bundleId: String,
+        pid: Int32,
+        launchedAt: Date,
+        binarySha256: String,
+        window: SelfTestReport.WindowInfo,
+        firstPaintMs: Int,
+        refreshMs: Int,
+        libraries: [VeleItem],
+        rows: [SelfTestReport.RowInfo],
+        diagnostics: VeleDiagnostics.Snapshot,
+        refreshState: RefreshState
+    ) -> SelfTestReport {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+
+        var refreshFailures = homeRefreshFailures(
+            endpoints: diagnostics.endpoints,
+            eligibleLibraryCount: VeleHomeLoader.eligibleLibraries(libraries).count
+        )
+        if refreshState == .failed && refreshFailures.isEmpty {
+            refreshFailures = ["home"]
+        }
+
+        return SelfTestReport(
+            version: 1,
+            bundleId: bundleId,
+            pid: pid,
+            launchedAtISO: formatter.string(from: launchedAt),
+            binarySha256: binarySha256,
+            window: window,
+            timing: SelfTestReport.TimingInfo(
+                firstPaintMs: firstPaintMs,
+                refreshMs: refreshMs,
+                endpoints: diagnostics.endpoints
+            ),
+            home: SelfTestReport.HomeInfo(
+                libraries: libraries.count,
+                rows: rows,
+                refreshFailures: refreshFailures
+            ),
+            images: diagnostics.images
+        )
+    }
+
     @MainActor
     private static func buildReport(
         state: AppState,
         binarySha256: String,
         launchedAt: Date,
         window: NSWindow?,
-        rows: [SelfTestReport.RowInfo]
+        rows: [SelfTestReport.RowInfo],
+        diagnostics: VeleDiagnostics.Snapshot,
+        refreshState: RefreshState
     ) -> SelfTestReport {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-
-        let diag = VeleDiagnostics.shared.snapshot()
         let windowInfo: SelfTestReport.WindowInfo
         if let window, isOnScreen(window) {
             windowInfo = SelfTestReport.WindowInfo(
@@ -297,23 +415,18 @@ enum SelfTestRunner {
             windowInfo = SelfTestReport.WindowInfo(visible: false, width: 0, height: 0)
         }
 
-        return SelfTestReport(
-            version: 1,
+        return makeReport(
             bundleId: Bundle.main.bundleIdentifier ?? "unknown",
             pid: ProcessInfo.processInfo.processIdentifier,
-            launchedAtISO: formatter.string(from: launchedAt),
+            launchedAt: launchedAt,
             binarySha256: binarySha256,
             window: windowInfo,
-            timing: SelfTestReport.TimingInfo(
-                firstPaintMs: state.firstPaintMs,
-                refreshMs: state.refreshMs,
-                endpoints: diag.endpoints
-            ),
-            home: SelfTestReport.HomeInfo(
-                libraries: state.libraries.count,
-                rows: rows
-            ),
-            images: diag.images
+            firstPaintMs: state.firstPaintMs,
+            refreshMs: state.refreshMs,
+            libraries: state.libraries,
+            rows: rows,
+            diagnostics: diagnostics,
+            refreshState: refreshState
         )
     }
 
@@ -477,7 +590,7 @@ enum SelfTestRunner {
         try png.write(to: url, options: .atomic)
     }
 
-    private static func writeReport(_ report: SelfTestReport, to path: String) throws {
+    static func writeReport(_ report: SelfTestReport, to path: String) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(report)

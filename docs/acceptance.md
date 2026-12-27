@@ -14,7 +14,7 @@ Vele uses a side-by-side deployment and gated promotion workflow so new builds a
 Vele --selftest <out.json> [--snapshot <out.png>] [--selftest-timeout <seconds>]
 ```
 
-- `--selftest <out.json>`: Launch normally, wait until the home refresh finishes, write JSON v1 to `<out.json>`, and exit `0`. Exits non-zero on timeout (`1`), when no window is visible on screen (`2`), or when snapshot rendering fails (`3`).
+- `--selftest <out.json>`: Launch normally, wait until the home refresh finishes, write JSON v1 to `<out.json>`, and exit `0`. Exits `1` on timeout, report write failure, or when the home refresh fails or `home.refreshFailures` is non-empty (on refresh failure the report is still written to `<out.json>`); exits `2` when no window is visible on screen; exits `3` when snapshot rendering fails.
 - `--snapshot <out.png>`: Render the key window content view to PNG via `bitmapImageRepForCachingDisplay(in:)` (no Screen Recording permission required).
 - `--selftest-timeout <seconds>`: Timeout in seconds (default `40`).
 
@@ -45,11 +45,16 @@ Selftest output contains only generic operational metrics and never includes ser
 | `timing.refreshMs` | integer | Milliseconds from refresh start to home refresh completion (`-1` if not finished). |
 | `timing.endpoints` | array | Latest up to `500` recorded `VeleClient` calls (`request`, `publicInfo`, `login`) in chronological order as `{ "name", "ms", "status" }`. `name` is a fixed generic category (`public_info`, `login`, `views`, `resume`, `nextup`, `latest`, `items`, `item`, `seasons`, `episodes`, `playback_info`, `playing_start`, `playing_progress`, `playing_stopped`, or `other`), `ms` is elapsed duration in milliseconds, and `status` is the HTTP status code or `-1` when no HTTP response arrived. |
 | `home.libraries` | integer | Number of libraries returned by the server. |
+| `home.refreshFailures` | array | Generic names of failed home refresh calls (`views`, `resume`, `nextup`, `latest`, each at most once in this order), or `["home"]` when the refresh ended with a home error and no failed endpoint name was found. Empty (`[]`) when home refresh succeeded cleanly; never contains error text, server URLs, or titles. |
 | `home.rows` | array | Generic row summaries `{ "id", "items", "realPosters", "placeholders", "failedImages" }`. `items` is the full row item count; the poster counts cover up to the first 20 items in the row. |
 | `images` | object | Cumulative `VeleDiagnostics` image outcome counters `{ "memory", "disk", "network", "failed", "placeholder" }` recorded during the run, including both UI image loads through `ImageCache` and the self-test's own poster check. |
 
 ### What Each Number Counts
 
+- **Home refresh failures (`home.refreshFailures`)**: Evaluated from `VeleDiagnostics` endpoint records and eligible libraries (`movies` / `tvshows`, deduplicated by ID):
+  - `views`, `resume`, `nextup`: failed when no record exists or the last record's status is outside `2xx`.
+  - `latest`: failed when any record has a status that is neither `2xx` nor `404` (a `404` alone is allowed because the client retries the legacy path), or when fewer `2xx` records exist than eligible libraries.
+  - `home`: recorded when the home refresh finished with a home error and none of the four endpoint names failed.
 - **Row poster check (`home.rows[*]`)**: Row IDs are normalized to generic identifiers (`resume`, `nextup`, `latest-0`..`latest-n`, `row-0`..`row-n`). For each row, the self-test samples up to the first 20 items via `VeleImageURLs.cardURL(for:client:)` and loads each URL through `ImageCache.shared.image(for:maxPixel: 360)`:
   - `items`: Total items in the row (before the 20-item sampling cap).
   - `realPosters`: Sampled items whose image loaded successfully.
@@ -70,6 +75,7 @@ Selftest output contains only generic operational metrics and never includes ser
   "bundleId": "org.vele.app.next",
   "home": {
     "libraries": 2,
+    "refreshFailures": [],
     "rows": [
       {
         "failedImages": 0,
@@ -185,4 +191,5 @@ If any check fails, `promote.sh` exits non-zero before moving the installed bund
 | *(fixed)* | `0` | App exits with status `0` within the bounded timeout. |
 | *(fixed)* | `PNG` | Snapshot is a fresh, non-empty, decodable PNG written during this run. |
 | *(fixed)* | `true` | `window.visible == true`. |
+| *(fixed)* | `[]` | `home refresh`: `home.refreshFailures` is present and an empty array (`[]`). |
 | *(fixed)* | `1` | `home.rows.length >= 1`. |

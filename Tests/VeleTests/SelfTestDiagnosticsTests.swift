@@ -364,4 +364,318 @@ final class SelfTestDiagnosticsTests: XCTestCase {
         XCTAssertEqual(counts, SelfTestRunner.PosterCounts(realPosters: 0, placeholders: 2, failedImages: 0))
         XCTAssertEqual(diag.snapshot().images, VeleDiagnostics.ImageCounters(placeholder: 2))
     }
+
+    func testRefreshStateDecisionRules() {
+        // Loading always stays running regardless of refreshMs or homeError.
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: -1, isLoading: true, homeError: nil),
+            .running
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 0, isLoading: true, homeError: nil),
+            .running
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 120, isLoading: true, homeError: "synthetic error"),
+            .running
+        )
+
+        // Finished without error succeeds when refreshMs >= 0.
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 0, isLoading: false, homeError: nil),
+            .succeeded
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 240, isLoading: false, homeError: nil),
+            .succeeded
+        )
+
+        // Fault A: error together with refreshMs >= 0 always fails.
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 0, isLoading: false, homeError: "synthetic error"),
+            .failed
+        )
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: 185, isLoading: false, homeError: "synthetic error"),
+            .failed
+        )
+
+        // Error with refreshMs == -1 also fails.
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: -1, isLoading: false, homeError: "synthetic error"),
+            .failed
+        )
+
+        // Neither an error nor a finished refresh still runs.
+        XCTAssertEqual(
+            SelfTestRunner.refreshState(refreshMs: -1, isLoading: false, homeError: nil),
+            .running
+        )
+    }
+
+    func testHomeRefreshFailuresDetection() {
+        func record(_ name: String, _ status: Int) -> VeleDiagnostics.EndpointRecord {
+            VeleDiagnostics.EndpointRecord(name: name, ms: 10, status: status)
+        }
+
+        // All good (including non-home failure ignored and 2xx boundary).
+        let allGood = [
+            record("views", 200),
+            record("resume", 200),
+            record("nextup", 204),
+            record("latest", 200),
+            record("other", 500),
+        ]
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(endpoints: allGood, eligibleLibraryCount: 1),
+            []
+        )
+
+        // Each of the four names with 500 and with -1.
+        for badStatus in [500, -1] {
+            XCTAssertEqual(
+                SelfTestRunner.homeRefreshFailures(
+                    endpoints: [
+                        record("views", badStatus),
+                        record("resume", 200),
+                        record("nextup", 200),
+                        record("latest", 200),
+                    ],
+                    eligibleLibraryCount: 1
+                ),
+                ["views"]
+            )
+            XCTAssertEqual(
+                SelfTestRunner.homeRefreshFailures(
+                    endpoints: [
+                        record("views", 200),
+                        record("resume", badStatus),
+                        record("nextup", 200),
+                        record("latest", 200),
+                    ],
+                    eligibleLibraryCount: 1
+                ),
+                ["resume"]
+            )
+            XCTAssertEqual(
+                SelfTestRunner.homeRefreshFailures(
+                    endpoints: [
+                        record("views", 200),
+                        record("resume", 200),
+                        record("nextup", badStatus),
+                        record("latest", 200),
+                    ],
+                    eligibleLibraryCount: 1
+                ),
+                ["nextup"]
+            )
+            XCTAssertEqual(
+                SelfTestRunner.homeRefreshFailures(
+                    endpoints: [
+                        record("views", 200),
+                        record("resume", 200),
+                        record("nextup", 200),
+                        record("latest", badStatus),
+                    ],
+                    eligibleLibraryCount: 1
+                ),
+                ["latest"]
+            )
+        }
+
+        // Last record decides for views, resume, nextup; order and deduplication are fixed.
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(
+                endpoints: [
+                    record("views", 500),
+                    record("views", 200),
+                    record("resume", 200),
+                    record("nextup", 200),
+                    record("latest", 200),
+                ],
+                eligibleLibraryCount: 1
+            ),
+            []
+        )
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(
+                endpoints: [
+                    record("latest", 500),
+                    record("latest", -1),
+                    record("nextup", 500),
+                    record("views", 200),
+                    record("views", 500),
+                    record("resume", 200),
+                ],
+                eligibleLibraryCount: 1
+            ),
+            ["views", "nextup", "latest"]
+        )
+
+        // No record at all.
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(endpoints: [], eligibleLibraryCount: 1),
+            ["views", "resume", "nextup", "latest"]
+        )
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(endpoints: [], eligibleLibraryCount: 0),
+            ["views", "resume", "nextup"]
+        )
+
+        // latest with 404 followed by 200 passes (legacy fallback).
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(
+                endpoints: [
+                    record("views", 200),
+                    record("resume", 200),
+                    record("nextup", 200),
+                    record("latest", 404),
+                    record("latest", 200),
+                ],
+                eligibleLibraryCount: 1
+            ),
+            []
+        )
+
+        // latest with 404 only fails when an eligible library exists.
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(
+                endpoints: [
+                    record("views", 200),
+                    record("resume", 200),
+                    record("nextup", 200),
+                    record("latest", 404),
+                ],
+                eligibleLibraryCount: 1
+            ),
+            ["latest"]
+        )
+
+        // latest with a 500 fails even when enough 200 records also exist.
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(
+                endpoints: [
+                    record("views", 200),
+                    record("resume", 200),
+                    record("nextup", 200),
+                    record("latest", 500),
+                    record("latest", 200),
+                ],
+                eligibleLibraryCount: 1
+            ),
+            ["latest"]
+        )
+
+        // Two eligible libraries and only one 200 latest answer fails.
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(
+                endpoints: [
+                    record("views", 200),
+                    record("resume", 200),
+                    record("nextup", 200),
+                    record("latest", 200),
+                ],
+                eligibleLibraryCount: 2
+            ),
+            ["latest"]
+        )
+
+        // No eligible library passes without latest records.
+        XCTAssertEqual(
+            SelfTestRunner.homeRefreshFailures(
+                endpoints: [
+                    record("views", 200),
+                    record("resume", 200),
+                    record("nextup", 200),
+                ],
+                eligibleLibraryCount: 0
+            ),
+            []
+        )
+    }
+
+    func testReportWritesRefreshFailuresAndFallsBackToHomeOnError() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let libraries = [
+            VeleItem(id: "lib-1", name: "Library A", type: "CollectionFolder", collectionType: "movies"),
+            VeleItem(id: "lib-2", name: "Library B", type: "CollectionFolder", collectionType: "music"),
+        ]
+        let okEndpoints = [
+            VeleDiagnostics.EndpointRecord(name: "views", ms: 10, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "resume", ms: 12, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "nextup", ms: 14, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "latest", ms: 16, status: 200),
+        ]
+        let windowInfo = SelfTestReport.WindowInfo(visible: true, width: 1280, height: 800)
+
+        // 1. Clean refresh writes empty refreshFailures and keeps version 1.
+        let okReport = SelfTestRunner.makeReport(
+            bundleId: "org.vele.app.next",
+            pid: 42,
+            launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            binarySha256: String(repeating: "a", count: 64),
+            window: windowInfo,
+            firstPaintMs: 50,
+            refreshMs: 120,
+            libraries: libraries,
+            rows: [],
+            diagnostics: VeleDiagnostics.Snapshot(endpoints: okEndpoints, images: VeleDiagnostics.ImageCounters()),
+            refreshState: .succeeded
+        )
+        let okPath = dir.appendingPathComponent("ok.json").path
+        try SelfTestRunner.writeReport(okReport, to: okPath)
+        let okJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: okPath))) as? [String: Any]
+        )
+        XCTAssertEqual(okJSON["version"] as? Int, 1)
+        let okHome = try XCTUnwrap(okJSON["home"] as? [String: Any])
+        XCTAssertEqual(okHome["libraries"] as? Int, 2)
+        XCTAssertEqual(okHome["refreshFailures"] as? [String], [])
+
+        // 2. Refresh error with no failed endpoint name records ["home"] only.
+        let homeErrorReport = SelfTestRunner.makeReport(
+            bundleId: "org.vele.app.next",
+            pid: 42,
+            launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            binarySha256: String(repeating: "a", count: 64),
+            window: windowInfo,
+            firstPaintMs: 50,
+            refreshMs: 120,
+            libraries: libraries,
+            rows: [],
+            diagnostics: VeleDiagnostics.Snapshot(endpoints: okEndpoints, images: VeleDiagnostics.ImageCounters()),
+            refreshState: .failed
+        )
+        let homeErrPath = dir.appendingPathComponent("home-error.json").path
+        try SelfTestRunner.writeReport(homeErrorReport, to: homeErrPath)
+        let homeErrJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: homeErrPath))) as? [String: Any]
+        )
+        let homeErrHome = try XCTUnwrap(homeErrJSON["home"] as? [String: Any])
+        XCTAssertEqual(homeErrHome["refreshFailures"] as? [String], ["home"])
+
+        // 3. Refresh error with a failed endpoint name keeps the endpoint name without adding "home".
+        let viewsFailEndpoints = [
+            VeleDiagnostics.EndpointRecord(name: "views", ms: 10, status: 500),
+            VeleDiagnostics.EndpointRecord(name: "resume", ms: 12, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "nextup", ms: 14, status: 200),
+            VeleDiagnostics.EndpointRecord(name: "latest", ms: 16, status: 200),
+        ]
+        let viewsFailReport = SelfTestRunner.makeReport(
+            bundleId: "org.vele.app.next",
+            pid: 42,
+            launchedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            binarySha256: String(repeating: "a", count: 64),
+            window: windowInfo,
+            firstPaintMs: 50,
+            refreshMs: 120,
+            libraries: libraries,
+            rows: [],
+            diagnostics: VeleDiagnostics.Snapshot(endpoints: viewsFailEndpoints, images: VeleDiagnostics.ImageCounters()),
+            refreshState: .failed
+        )
+        XCTAssertEqual(viewsFailReport.home.refreshFailures, ["views"])
+    }
 }

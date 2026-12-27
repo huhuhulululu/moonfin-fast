@@ -1,0 +1,8 @@
+VERDICT: APPROVE
+NONCE: 14f9c5c95347387bc067582f
+SHA: 70f4cc18fe79669b3864e7ccb3eb50a136ddaed1
+NOTE: Task text and original goal match; no departure.
+NOTE: Verify commands passed: swift build --target VeleCore; swift test --filter VeleCoreTests.ServerScope (39 tests).
+NOTE: User-name-only configure stores a clean address; the added test does not assert the suite lacks that user name.
+NOTE: The revision is larger than the stated size of about 350 lines.
+NOTE: Commit message form is not a reject reason.
